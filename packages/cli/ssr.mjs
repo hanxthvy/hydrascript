@@ -471,88 +471,114 @@ export async function createRenderer({ cwd, bundlePath, shellPath }) {
       // So the whole streaming setup runs inside `withRequest`: `handle.pipe()`
       // is what starts the render, and async continuations created under
       // AsyncLocalStorage inherit the store.
-      const start = () => {
-        const element = m.renderSync(pattern, params, url, data);
-        if (!element) return null;
-
-        let shellFailed = null;
-        const handle = renderToPipeableStream(element, {
-          onShellError(err) {
-            shellFailed = err;
-          },
-          onError(err) {
-            // A boundary failed AFTER the shell. The page still ships, so this is
-            // a log line rather than a failed request — the same distinction the
-            // buffered path makes between a 500 and a rendered error boundary.
-            console.error(`[hydra] SSR stream error for ${pattern}: ${err && err.message ? err.message : err}`);
-          },
-        });
-
-        // Three writes, in order: the head (that is the early first byte), React's
-        // chunks as they are produced, then the data tag and the closing tags.
-        // The last part can only be written once the loader's result exists —
-        // which is the wait streaming exists to hide.
-        const out = new PassThrough();
-        out.write(head);
-
-        let finished = false;
-
-        // A client that navigates away mid-stream leaves React rendering into a
-        // pipe nobody reads: the work continues to completion, holding the
-        // component tree and the loader's data for a response that will never
-        // arrive. One aborted tab is nothing; a mobile client that cancels on
-        // every scroll is a permanent leak. `handle.abort()` is the only thing
-        // that actually stops the render — destroying the PassThrough alone
-        // leaves it going.
-        out.on('close', () => {
-          if (!finished) {
-            try {
-              handle.abort();
-            } catch {
-              /* the handle refuses after completion; that is a no-op we ignore */
-            }
-          }
-        });
-        const finish = () => {
-          if (finished) return;
-          finished = true;
-          // Nothing this request put in the module-global slot may outlive it: a
-          // later render that has no async context (the SSG pass, a tool) must not
-          // find this request's data there.
-          try {
-            if (typeof m.__clear_seed === 'function') m.__clear_seed();
-          } catch {
-            /* clearing must never be the thing that breaks a response */
-          }
-          if (shellFailed) {
-            out.destroy(shellFailed);
+      // The promise resolves ONLY once React's shell is ready — before that
+      // nothing has been written, and a shell that throws can still be answered
+      // with a real 500 page by the buffered path. Resolving earlier committed
+      // the status line first, so `onShellError` could only truncate a 200.
+      const start = () =>
+        new Promise((resolve, reject) => {
+          const element = m.renderSync(pattern, params, url, data);
+          if (!element) {
+            resolve(null);
             return;
           }
-          out.end(injectData('', dataTag(pattern, url, data)) + tail);
-        };
 
-        // React's pipe writes into `sink` and ends it when the render is done;
-        // completion is observed there because the handle is not an emitter.
-        //
-        // React's FIRST chunk begins with a script that hides the fallbacks it
-        // intends to replace later, and the markup follows immediately. The data
-        // tag must come after ALL of it, not merely after the first chunk — the
-        // previous version appended it on React's `end` but React had not flushed
-        // its last chunk yet, so the tag landed between the shell and the markup.
-        // A client reading it would trust a payload for a document that had not
-        // finished arriving.
-        const sink = new PassThrough();
-        sink.on('data', (chunk) => out.write(chunk));
-        sink.on('end', finish);
-        sink.on('error', (err) => out.destroy(err));
-        handle.pipe(sink);
+          let out = null;
+          let handle = null;
+          let settled = false;
+          const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            try {
+              if (handle) handle.abort();
+            } catch {
+              /* already completed */
+            }
+            // No `out.destroy(err)`: the caller never received `out`, so an
+            // 'error' event on it has no listener and takes the process down.
+            reject(err);
+          };
+          handle = renderToPipeableStream(element, {
+            onShellReady() {
+              if (settled) return;
+              settled = true;
+              resolve(out);
+            },
+            onShellError(err) {
+              fail(err);
+            },
+            onError(err) {
+              // A boundary failed AFTER the shell. The page still ships, so this is
+              // a log line rather than a failed request — the same distinction the
+              // buffered path makes between a 500 and a rendered error boundary.
+              console.error(`[hydra] SSR stream error for ${pattern}: ${err && err.message ? err.message : err}`);
+            },
+          });
 
-        return out;
-      };
+          // Three writes, in order: the head (that is the early first byte), React's
+          // chunks as they are produced, then the data tag and the closing tags.
+          // The last part can only be written once the loader's result exists —
+          // which is the wait streaming exists to hide.
+          out = new PassThrough();
+          out.write(head);
 
-      const out = m.withRequest
+          let finished = false;
+
+          // A client that navigates away mid-stream leaves React rendering into a
+          // pipe nobody reads: the work continues to completion, holding the
+          // component tree and the loader's data for a response that will never
+          // arrive. One aborted tab is nothing; a mobile client that cancels on
+          // every scroll is a permanent leak. `handle.abort()` is the only thing
+          // that actually stops the render — destroying the PassThrough alone
+          // leaves it going.
+          out.on('close', () => {
+            if (!finished) {
+              try {
+                handle.abort();
+              } catch {
+                /* the handle refuses after completion; that is a no-op we ignore */
+              }
+            }
+          });
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            // Nothing this request put in the module-global slot may outlive it: a
+            // later render that has no async context (the SSG pass, a tool) must not
+            // find this request's data there.
+            try {
+              if (typeof m.__clear_seed === 'function') m.__clear_seed();
+            } catch {
+              /* clearing must never be the thing that breaks a response */
+            }
+            out.end(injectData('', dataTag(pattern, url, data)) + tail);
+          };
+
+          // React's pipe writes into `sink` and ends it when the render is done;
+          // completion is observed there because the handle is not an emitter.
+          //
+          // React's FIRST chunk begins with a script that hides the fallbacks it
+          // intends to replace later, and the markup follows immediately. The data
+          // tag must come after ALL of it, not merely after the first chunk — the
+          // previous version appended it on React's `end` but React had not flushed
+          // its last chunk yet, so the tag landed between the shell and the markup.
+          // A client reading it would trust a payload for a document that had not
+          // finished arriving.
+          const sink = new PassThrough();
+          sink.on('data', (chunk) => out.write(chunk));
+          sink.on('end', finish);
+          sink.on('error', (err) => out.destroy(err));
+          // `handle.pipe()` is what starts the render; it is called synchronously
+          // here so `onShellReady`/`onShellError` fire inside the promise, and the
+          // continuations stay under `withRequest`'s AsyncLocalStorage store.
+          handle.pipe(sink);
+        });
+
+      // A shell that throws rejects here, BEFORE any status is committed, so
+      // the caller falls back to the buffered `renderPage` and a real 500 page.
+      const out = await (m.withRequest
         ? m.withRequest({ path: pattern, url, data }, start)
-        : start();
+        : start());
       if (!out) return null;
 
       return { pattern, params, data, meta: hit.route.meta || null, intent: null, stream: out };
@@ -583,7 +609,18 @@ export async function createRenderer({ cwd, bundlePath, shellPath }) {
       if (typeof mod.renderNotFound !== 'function') return null;
       const element = mod.renderNotFound(url);
       if (!element) return null;
-      const rendered = renderToString(element);
+      let rendered;
+      try {
+        rendered = renderToString(element);
+      } finally {
+        // `mod.renderNotFound` seeds the module-global slot; leaving it set
+        // made a later synchronous render with no seed see the 404 payload.
+        try {
+          if (typeof mod.__clear_seed === 'function') mod.__clear_seed();
+        } catch {
+          /* clearing must never be the thing that breaks a response */
+        }
+      }
       const html = injectMarkup(shell, rendered);
       return { pattern: '/__404', params: {}, data: null, html: rendered, document: html };
     },
@@ -606,6 +643,16 @@ export async function handleDataRequest(req, res, renderer, url, opts = {}) {
     // loader reads the request), so a shared cache storing one visitor's JSON is
     // a cross-user leak. `nosniff` because this is JSON a browser must never
     // execute as a document.
+    // Serialize FIRST: a circular or BigInt payload must become a 500 envelope,
+    // not a `data_unserializable` body under an already-committed 200 status.
+    let body_;
+    try {
+      body_ = JSON.stringify(body);
+    } catch (e) {
+      console.error(`[hydra] data endpoint: unserializable payload for ${target}: ${e && e.message ? e.message : e}`);
+      status = 500;
+      body_ = JSON.stringify(errorBody('data_unserializable', 'the loader returned a value that is not JSON-serializable', null, 500));
+    }
     // Cookies a loader set while this ran (`cookies(event).set(...)`) ride the
     // bag on the request object and are written here, once, before the status
     // line — a 5xx drops them, which is the rule in headers-out.mjs.
@@ -616,18 +663,6 @@ export async function handleDataRequest(req, res, renderer, url, opts = {}) {
       Vary: 'Cookie, Authorization',
       'X-Content-Type-Options': 'nosniff',
     });
-    // Serialize first: a loader that returned something circular must not take
-    // the process with it after the header is on the wire.
-    let body_ = 'null';
-    try {
-      body_ = JSON.stringify(body);
-    } catch (e) {
-      res.end(
-        JSON.stringify({ error: 'internal error', code: 'data_unserializable', ref: 'data' }),
-      );
-      console.error(`[hydra] data endpoint: unserializable payload for ${target}: ${e && e.message ? e.message : e}`);
-      return;
-    }
     res.end(body_);
   };
   if (!target) return json(400, errorBody('data_missing_url', 'missing ?url='));

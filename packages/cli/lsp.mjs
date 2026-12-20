@@ -47,7 +47,8 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { findCompilerPath } from './compiler-paths.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -63,13 +64,7 @@ export const PROTOCOL_VERSION = '3.17';
  * cannot open the file.
  */
 export function findCompiler() {
-  const env = process.env.HYDRA_COMPILER;
-  if (env && fs.existsSync(env)) return env;
-  for (const rel of ['../../bin/hydra', '../bin/hydra']) {
-    const p = path.resolve(HERE, rel);
-    if (fs.existsSync(p)) return p;
-  }
-  return null;
+  return findCompilerPath('cli');
 }
 
 /**
@@ -793,16 +788,32 @@ export function renameFor(text, line, character, newName) {
 
 /* ------------------------------------------------------------------- protocol */
 
-/** `file:///...` for a path, percent-encoded where it must be. */
+/**
+ * `file:///...` for a path.
+ *
+ * Built by `pathToFileURL`, not by string surgery: the hand-rolled version
+ * turned `C:\\x` into `file://C%3A/x`, which no editor can resolve.
+ */
 export function pathToUri(p) {
-  const abs = path.resolve(p).split(path.sep).join('/');
-  return 'file://' + abs.split('/').map(encodeURIComponent).join('/');
+  try {
+    return pathToFileURL(path.resolve(p)).href;
+  } catch {
+    return String(p);
+  }
 }
 
-/** The path behind a `file://` URI. */
+/**
+ * The path behind a `file://` URI, or '' when it is not one.
+ *
+ * `decodeURIComponent` used to run unguarded on the raw string inside the
+ * message loop, so a malformed `%` from a client killed the server.
+ */
 export function uriToPath(uri) {
-  const bare = String(uri).replace(/^file:\/\//, '');
-  return decodeURIComponent(bare);
+  try {
+    return fileURLToPath(String(uri));
+  } catch {
+    return '';
+  }
 }
 
 /**

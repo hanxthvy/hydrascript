@@ -127,6 +127,9 @@ export function isFrameworkKnob(key) {
 }
 
 export function loadProjectEnv(cwd, target = process.env, mode = process.env.NODE_ENV || 'production') {
+  // Normalized once: `./proj` and `/abs/proj` are one project, and their keys
+  // disagreed, so a second call deleted the first call's variables.
+  cwd = path.resolve(cwd);
   // Merged in precedence order; a later file wins for the same key.
   const vars = {};
   let found = 0;
@@ -169,7 +172,9 @@ export function loadProjectEnv(cwd, target = process.env, mode = process.env.NOD
     // A real environment variable wins. The deploy's secrets live there, and a
     // `.env` that shipped inside a tarball must not silently override them. A
     // key this process already took from the file is ours to update.
-    if (!owned(k) && target[k] !== undefined && target[k] !== '') continue;
+    // An empty string is a VALUE a deploy set on purpose (`FOO=`), so the file
+    // must not overwrite it. `!== undefined` alone is the rule the header says.
+    if (!owned(k) && target[k] !== undefined) continue;
     target[k] = v;
     FROM_FILE.add(`${cwd}\u0000${k}`);
     applied.push(k);
@@ -209,11 +214,12 @@ export function publicEnvValues(env = process.env) {
 /**
  * Names the build itself provides, so they are not project secrets.
  *
- * `NODE_ENV` is the one that appears in ordinary library code (`if
- * (process.env.NODE_ENV !== 'production')`) and is already replaced by the
- * `define` block; refusing it would fail every React project on day one.
+ * `NODE_ENV` appears in ordinary library code, and `import.meta.env.DEV` /
+ * `PROD` / `MODE` / `SSR` / `BASE_URL` are the six constants the docs document
+ * and `envDefines` replaces with literal values. Refusing them failed the build
+ * on a documented read.
  */
-const BUILD_PROVIDED = new Set(['NODE_ENV']);
+const BUILD_PROVIDED = new Set(['NODE_ENV', 'MODE', 'DEV', 'PROD', 'SSR', 'BASE_URL']);
 
 /** `process.env.NAME`, `process.env["NAME"]`, and the `import.meta.env` forms. */
 const DOT_ACCESS = /(?:process\.env|import\.meta\.env)\.([A-Za-z_$][\w$]*)/g;

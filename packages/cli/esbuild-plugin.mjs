@@ -37,6 +37,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { compilerDir, findCompilerPath } from './compiler-paths.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const selfRequire = createRequire(import.meta.url);
@@ -55,17 +56,12 @@ export const SCRIPT_EXT = /\.(hys|hs)$/;
  * binary came from an optional dependency would still be asked for the addon in
  * `bin/`, which is the failure "the CLI runs but `hydra build` cannot compile".
  */
-function compilerDir() {
-  const dir = process.env.HYDRA_COMPILER_DIR;
-  return dir && fs.existsSync(dir) ? dir : path.join(HERE, '../../bin');
-}
-
 function defaultAddonPath() {
-  return path.join(compilerDir(), 'hydra.node');
+  return findCompilerPath('addon');
 }
 
 function defaultCliPath() {
-  return path.join(compilerDir(), process.platform === 'win32' ? 'hydra.exe' : 'hydra');
+  return findCompilerPath('cli') || path.join(compilerDir(), process.platform === 'win32' ? 'hydra.exe' : 'hydra');
 }
 
 function loadAddon(p) {

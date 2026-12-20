@@ -18,7 +18,11 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+/** The shared matcher, as a specifier esbuild resolves from the generated entry. */
+const ROUTER_CORE = path.resolve(HERE, '../../runtime/router-core.js').split(path.sep).join('/');
 
+import { fileURLToPath } from 'node:url';
 import { matchRoute } from '../../runtime/router-core.js';
 import { routesEsbuildPlugin } from './router.mjs';
 
@@ -71,6 +75,7 @@ export function actionBundleSource(table, pairs) {
     lines.push(`import * as ${id} from ${JSON.stringify(abs)};`);
   }
 
+  lines.push(`import { matchRoute } from ${JSON.stringify(ROUTER_CORE)};`);
   lines.push('');
   lines.push('export const routes = ' + JSON.stringify(
     table.routes.map((r) => ({
@@ -115,27 +120,7 @@ export function actionBundleSource(table, pairs) {
   lines.push('}');
   lines.push('');
   lines.push('function match(url) {');
-  lines.push('  for (const route of routes) {');
-  lines.push('    const params = matchSegments(split(url), route.segments);');
-  lines.push('    if (params) return { route, params };');
-  lines.push('  }');
-  lines.push('  return null;');
-  lines.push('}');
-  lines.push('function split(url) {');
-  lines.push('  const clean = ("/" + String(url || "/").replace(/^\\/+/, "")).replace(/\\/+$/, "");');
-  lines.push('  return clean === "/" ? [] : clean.slice(1).split("/");');
-  lines.push('}');
-  lines.push('function matchSegments(parts, pattern) {');
-  lines.push('  const params = {}; let i = 0;');
-  lines.push('  for (const seg of pattern) {');
-  lines.push('    if (seg.kind === "group") continue;');
-  lines.push('    if (seg.kind === "catchall") { params[seg.name] = parts.slice(i); return params; }');
-  lines.push('    if (i >= parts.length) return null;');
-  lines.push('    const v = parts[i++];');
-  lines.push('    if (seg.kind === "param") params[seg.name] = v;');
-  lines.push('    else if (seg.value !== v) return null;');
-  lines.push('  }');
-  lines.push('  return i === parts.length ? params : null;');
+  lines.push('  return matchRoute(url, routes);');
   lines.push('}');
   lines.push('');
   return lines.join('\n');
@@ -268,6 +253,22 @@ export function readBody(req, limitBytes = 1024 * 1024) {
       resolve(Buffer.concat(chunks).toString('utf8'));
     });
     req.on('error', fail);
+    req.on('aborted', () => {
+      const err = new Error('request aborted before the body was complete');
+      err.status = 400;
+      err.code = 'request_aborted';
+      fail(err);
+    });
+    // `close` fires after a normal end too, so it only counts when the body
+    // never completed. Without either listener the promise stayed pending
+    // forever and the request slot leaked.
+    req.on('close', () => {
+      if (settled || req.complete) return;
+      const err = new Error('request closed before the body was complete');
+      err.status = 400;
+      err.code = 'request_aborted';
+      fail(err);
+    });
   });
 }
 
