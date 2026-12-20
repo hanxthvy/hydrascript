@@ -82,21 +82,17 @@ function resolveBinary() {
   }
 
   const triple = targetTriple();
-  const candidates = [
-    `@hydrascript/${triple}`,
-    // linux-x64-musl and linux-x64-gnu are different packages; a fallback to
-    // the gnu build on a musl system only produces a confusing loader error, so
-    // there is deliberately no cross-libc fallback.
-  ];
-  for (const name of candidates) {
-    try {
-      const pkgJson = require.resolve(`${name}/package.json`);
-      const dir = path.dirname(pkgJson);
-      const bin = path.join(dir, process.platform === 'win32' ? 'hydra.exe' : 'hydra');
-      if (fs.existsSync(bin)) return { path: bin, source: name };
-    } catch {
-      /* not installed for this platform: that is the normal case for the others */
-    }
+  // linux-x64-musl and linux-x64-gnu are different packages; a fallback to
+  // the gnu build on a musl system only produces a confusing loader error, so
+  // there is deliberately no cross-libc fallback.
+  const name = `@hydrascript/${triple}`;
+  try {
+    const pkgJson = require.resolve(`${name}/package.json`);
+    const dir = path.dirname(pkgJson);
+    const bin = path.join(dir, process.platform === 'win32' ? 'hydra.exe' : 'hydra');
+    if (fs.existsSync(bin)) return { path: bin, source: name };
+  } catch {
+    /* not installed for this platform: that is the normal case for the others */
   }
 
   const bundled = path.join(HERE, 'hydra');

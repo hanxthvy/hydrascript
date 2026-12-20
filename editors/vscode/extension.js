@@ -36,6 +36,7 @@ const {
   validateName,
   templateFor,
   cliCommandFor,
+  shellQuote,
 } = require('./src/cli');
 
 const LANGS = ['hyx', 'hys'];
@@ -118,7 +119,8 @@ function compiler() {
 
 /** Quote a path for `terminal.sendText`, which takes a whole shell line. */
 function quoted(value) {
-  return /[\s"']/.test(value) ? `"${String(value).replace(/"/g, '\\"')}"` : String(value);
+  // Single quotes: a `$()` or backtick in a workspace path must stay literal.
+  return shellQuote(value);
 }
 
 function compilerLine() {

@@ -25,7 +25,7 @@ fn usage() -> String {
          \x20 hydra preview [--port N]     preview production build\n\
          \x20 hydra serve|start [--port N] serve a built project for deployment\n\
          \x20 hydra run <file.hys> [args] execute script directly in memory\n\
-         \x20 hydra repl                  interactive Pythonic REPL\n\
+         \x20 hydra repl                  evaluate one line at a time (fresh process per line)\n\
          \x20 hydra watch [dir]           watch & recompile to watch-out/ on change\n\
          \x20 hydra <file.hyx>            compile to stdout\n\
          \x20 hydra <file.hys> -o out.mjs compile to output file\n\
@@ -153,7 +153,9 @@ fn main() -> ExitCode {
             }
             if json_mode {
                 // Hand-rolled so the binary needs no JSON crate.
-                let payload = format!("{{\"code\":{},\"map\":{}}}", json_string(&code), map);
+                let mut quoted = String::with_capacity(code.len() + 2);
+                hydra::scaffold::write_json_string(&code, &mut quoted);
+                let payload = format!("{{\"code\":{},\"map\":{}}}", quoted, map);
                 if let Some(out_path) = out_file {
                     if let Err(e) = std::fs::write(&out_path, payload) {
                         eprintln!("hydra: cannot write {}: {}", out_path, e);
@@ -206,23 +208,6 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
-}
-
-fn json_string(s: &str) -> String {
-    let mut o = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            other => o.push(other),
-        }
-    }
-    o.push('"');
-    o
 }
 
 const B64_STD: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

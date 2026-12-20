@@ -42,20 +42,13 @@ const SCRIPT_EXT = /\.(hys|hs)$/
  * the compiler, never through a bare relative hop.
  */
 function hydrascriptRoot() {
-  for (const spec of ['hydrascript/package.json']) {
-    try {
-      return path.dirname(selfRequire.resolve(spec))
-    } catch {}
-  }
-  // Same-package layout: this file lives at `<root>/vite-plugin/index.js`.
-  const sibling = path.join(HERE, '..', 'package.json')
   try {
-    if (path.basename(path.dirname(HERE)) !== 'node_modules') {
-      return path.dirname(HERE)
-    }
+    return path.dirname(selfRequire.resolve('hydrascript/package.json'))
   } catch {}
-  if (existsSync(sibling)) return path.join(HERE, '..')
-  return null
+  // Same-package layout: this file lives at `<root>/vite-plugin/index.js`.
+  // Installed standalone under node_modules/ the hop above is the only route;
+  // a bare `..` here would point at node_modules/ itself.
+  return path.basename(path.dirname(HERE)) === 'node_modules' ? null : path.dirname(HERE)
 }
 
 /** Where the native binary lives. Checked in order. */

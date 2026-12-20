@@ -16,6 +16,7 @@ pub fn init(args: &[String]) -> ExitCode {
 
     let force = args.iter().any(|a| a == "--force");
     let assume_yes = args.iter().any(|a| a == "--yes" || a == "-y");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
     let root = positional(args).map_or_else(|| PathBuf::from("."), PathBuf::from);
 
     if root.exists() && !root.is_dir() {
@@ -80,10 +81,12 @@ pub fn init(args: &[String]) -> ExitCode {
     if opts.layout == Layout::Pages {
         dirs.push("src/pages");
     }
-    for dir in dirs {
-        if let Err(e) = fs::create_dir_all(root.join(dir)) {
-            eprintln!("hydra: cannot create {}: {}", root.join(dir).display(), e);
-            return ExitCode::from(1);
+    if !dry_run {
+        for dir in dirs {
+            if let Err(e) = fs::create_dir_all(root.join(dir)) {
+                eprintln!("hydra: cannot create {}: {}", root.join(dir).display(), e);
+                return ExitCode::from(1);
+            }
         }
     }
 
@@ -191,6 +194,14 @@ pub fn init(args: &[String]) -> ExitCode {
             eprintln!("  exists {}", path.display());
         }
         return ExitCode::from(1);
+    }
+
+    if dry_run {
+        println!("Dry run — would scaffold {:?} (nothing written):", name);
+        for (path, _) in &files {
+            println!("  create {}", path.display());
+        }
+        return ExitCode::SUCCESS;
     }
 
     let mut written: Vec<PathBuf> = Vec::with_capacity(files.len());

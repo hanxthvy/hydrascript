@@ -106,10 +106,18 @@ test('a menu item maps to the command line the README documents', () => {
   assert.equal(cliCommandFor('hydra.dev'), 'hydra dev');
   assert.equal(cliCommandFor('hydra.build'), 'hydra build');
   assert.equal(cliCommandFor('hydra.routes'), 'hydra routes');
-  assert.equal(cliCommandFor('hydra.check', { file: '/p/src/pages/index.hyx' }), 'hydra check "/p/src/pages/index.hyx"');
-  assert.equal(cliCommandFor('hydra.format', { file: '/p/a.hyx' }), 'hydra fmt "/p/a.hyx"');
-  assert.equal(cliCommandFor('hydra.explain', { url: '/about' }), 'hydra explain "/about"');
+  assert.equal(cliCommandFor('hydra.check', { file: '/p/src/pages/index.hyx' }), "hydra check '/p/src/pages/index.hyx'");
+  assert.equal(cliCommandFor('hydra.format', { file: '/p/a.hyx' }), "hydra fmt '/p/a.hyx'");
+  assert.equal(cliCommandFor('hydra.explain', { url: '/about' }), "hydra explain '/about'");
   assert.equal(cliCommandFor('hydra.nothing'), null);
+});
+
+test('paths and URLs are single-quoted, so shell metacharacters stay literal', () => {
+  const file = `/p/a"$(touch pwn)'b.hyx`;
+  const line = cliCommandFor('hydra.check', { file });
+  assert.equal(line, `hydra check '/p/a"$(touch pwn)'\\''b.hyx'`);
+  const url = '/about?x=1&y=`id`';
+  assert.equal(cliCommandFor('hydra.explain', { url }), "hydra explain '/about?x=1&y=`id`'");
 });
 
 test('a .js CLI is run with node, and told it is node', () => {
