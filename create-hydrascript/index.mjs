@@ -30,7 +30,6 @@ TEMPLATES:
   --template=blank      one page, no router
   --template=blog       SSG blog: post index, [slug] page, loader, meta
   --template=dashboard  app shell: table, modal form, client state
-  --template=docs       SSG docs: nested layout, sidebar, two pages
 
 OPTIONS:
   --styling=tailwind|postcss|plain   --layout=pages|single
@@ -68,9 +67,13 @@ for (let i = 0; i < argv.length; i++) {
     dir = a;
     continue;
   }
+  // `hydra init` only accepts `--key=value`; join a split pair so
+  // `--template blog` reaches it in the form it parses.
+  if (HYDRA_VALUE_FLAGS.has(a) && i + 1 < argv.length) {
+    hydraArgs.push(`${a}=${argv[++i]}`);
+    continue;
+  }
   hydraArgs.push(a);
-  // `--template=blog` is one argv; `--template blog` is two.
-  if (HYDRA_VALUE_FLAGS.has(a) && i + 1 < argv.length) hydraArgs.push(argv[++i]);
 }
 
 if (!dir) {
