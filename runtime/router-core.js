@@ -152,7 +152,9 @@ export function parseQuery(urlPath) {
     const eq = pair.indexOf('=');
     const key = eq === -1 ? pair : pair.slice(0, eq);
     const value = eq === -1 ? '' : pair.slice(eq + 1);
-    out[decodePart(key)] = decodePart(value);
+    // Same reason as route params: `?constructor=a` must be a key, not a
+    // replacement for the object's own method, and `?__proto__=` must survive.
+    setParam(out, decodePart(key), decodePart(value));
   }
   return out;
 }

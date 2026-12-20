@@ -356,8 +356,7 @@ export function setattr(obj: any, name: string, value: any): any {
  */
 export function repr(x: any): string {
   if (typeof x === 'string') return JSON.stringify(x)
-  if (x === null) return 'None'
-  if (x === undefined) return 'None'
+  if (x == null) return 'None'
   if (typeof x === 'object') {
     try {
       return JSON.stringify(x)

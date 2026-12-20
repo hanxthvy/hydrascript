@@ -19,6 +19,8 @@
  * it at all.
  */
 
+import { createHmac, timingSafeEqual } from 'node:crypto'
+
 export interface Env {
   /** Read a variable, or throw. A missing required variable is a config bug. */
   require(name: string): string
@@ -126,18 +128,44 @@ export function revalidate(event: any, seconds: number, tags: string[] = []): vo
     throw new Error('hydra/server: revalidate() needs the event argument')
   }
   const box = event.cache
-  const n = Math.max(0, Math.trunc(Number(seconds)))
-  if (!Number.isFinite(n)) {
+  const raw = Math.trunc(Number(seconds))
+  if (!Number.isFinite(raw)) {
     throw new Error(`hydra/server: revalidate() seconds must be a number, got ${JSON.stringify(seconds)}`)
   }
+  // A ceiling, because `s-maxage` is written straight into `Cache-Control` and a
+  // page asking for ten years keeps a stale copy alive longer than the app will.
+  // One year is longer than any content this framework serves stays true.
+  const n = Math.min(REVALIDATE_MAX_SECONDS, Math.max(0, raw))
   if (!box || typeof box !== 'object') return
   box.seconds = n
   box.tags = Array.isArray(tags) ? tags.map(String) : []
 }
 
+/** RFC 7230 `token`: a header name, and nothing that could end the line early. */
+const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
+
+/**
+ * The longest `revalidate()` a page may ask for: one year.
+ *
+ * Longer than any content this framework serves stays true, and a `s-maxage`
+ * pointing a decade out is a mistake that outlives the deployment that made it.
+ */
+const REVALIDATE_MAX_SECONDS = 60 * 60 * 24 * 365
+
 /** `set_header(event, "X-Thing", "1")` — any response header, from a handler. */
 export function set_header(event: any, name: string, value: any): void {
-  headerBag(event).push([String(name), String(value)])
+  const n = String(name)
+  const v = String(value)
+  // Checked where the value is MADE. Node throws out of `writeHead` for both of
+  // these, which at request time is a 500 with no line to blame; here it is the
+  // handler's own line.
+  if (!HEADER_NAME_RE.test(n)) {
+    throw new Error(`hydra/server: ${JSON.stringify(n)} is not a valid header name`)
+  }
+  if (/[\x00-\x1f\x7f]/.test(v)) {
+    throw new Error(`hydra/server: header ${n} contains CR, LF or NUL`)
+  }
+  headerBag(event).push([n, v])
 }
 
 function requestHeaders(event: any): any {
@@ -148,7 +176,9 @@ function requestHeaders(event: any): any {
 }
 
 function parseCookieHeader(header: any): Record<string, string> {
-  const out: Record<string, string> = {}
+  // No prototype: a cookie named `__proto__` or `constructor` is data here, and
+  // `hasOwnProperty` lookups in the jar below must not see `Object.prototype`.
+  const out: Record<string, string> = Object.create(null)
   if (typeof header !== 'string' || header === '') return out
   for (const part of header.split(';')) {
     const eq = part.indexOf('=')
@@ -182,10 +212,33 @@ export interface CookieOptions {
   domain?: string
 }
 
+/** RFC 6265 `cookie-name`: a token, no `=`, `;`, `,`, space or control character. */
+const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+
+/** A `Set-Cookie` attribute value: no delimiter, no whitespace, no CTL. */
+const COOKIE_ATTR_BAD = /[\s;,\x00-\x1f\x7f]/
+
+function assertCookieAttr(what: string, value: string): string {
+  if (COOKIE_ATTR_BAD.test(value)) {
+    throw new Error(
+      `hydra/server: cookie ${what} ${JSON.stringify(value)} contains a delimiter or control character`,
+    )
+  }
+  return value
+}
+
 function serializeCookie(name: string, value: string, opts: CookieOptions = {}): string {
+  // The value is percent-encoded, so it cannot carry a delimiter. The NAME and
+  // the attributes are NOT, and an application that forwards request data into
+  // them (`?next=` used as a path, a per-tenant domain) would otherwise add
+  // attributes — a `Domain=` an attacker chose makes the cookie readable by
+  // every sibling origin, and a CRLF splits the header.
+  if (!COOKIE_NAME_RE.test(name)) {
+    throw new Error(`hydra/server: ${JSON.stringify(name)} is not a valid cookie name`)
+  }
   const parts = [`${name}=${encodeURIComponent(value)}`]
-  parts.push(`Path=${opts.path || '/'}`)
-  if (opts.domain) parts.push(`Domain=${opts.domain}`)
+  parts.push(`Path=${assertCookieAttr('Path', String(opts.path || '/'))}`)
+  if (opts.domain) parts.push(`Domain=${assertCookieAttr('Domain', String(opts.domain))}`)
   if (typeof opts.maxAge === 'number') parts.push(`Max-Age=${Math.trunc(opts.maxAge)}`)
   if (opts.expires !== undefined) {
     const when = opts.expires instanceof Date ? opts.expires : new Date(Number(opts.expires))
@@ -224,7 +277,7 @@ export function cookies(event: any): CookieJar {
   // the values properties is what makes `jar.get("sid")`, `jar["sid"]` and
   // `"sid" in jar` all mean the same thing — which is how the rest of the
   // language already behaves for dicts.
-  const jar: any = {}
+  const jar: any = Object.create(null)
   for (const [name, value] of Object.entries(found)) {
     // A cookie called `set` must not replace the method that writes cookies.
     if (name === 'get' || name === 'has' || name === 'all' || name === 'set' || name === 'delete') continue
@@ -249,18 +302,22 @@ export function cookies(event: any): CookieJar {
   }
   jar.has = (name: string) => Object.prototype.hasOwnProperty.call(found, name)
   jar.all = () => ({ ...found })
+  const JAR_METHODS = ['get', 'has', 'all', 'set', 'delete']
   jar.set = (name: string, value: string, options: CookieOptions = {}) => {
-    dropNamed(String(name))
-    bag.push(['Set-Cookie', serializeCookie(String(name), String(value), options)])
-    if (!(String(name) in { get: 1, has: 1, all: 1, set: 1, delete: 1 })) jar[String(name)] = String(value)
+    // Serialize BEFORE touching the bag: a refused name must not drop an
+    // earlier cookie's header on its way to throwing.
+    const n = String(name)
+    const header = serializeCookie(n, String(value), options)
+    dropNamed(n)
+    bag.push(['Set-Cookie', header])
+    if (!JAR_METHODS.includes(n)) jar[n] = String(value)
   }
   jar.delete = (name: string, options: CookieOptions = {}) => {
-    dropNamed(String(name))
-    bag.push([
-      'Set-Cookie',
-      serializeCookie(String(name), '', { ...options, maxAge: 0, expires: new Date(0) }),
-    ])
-    delete jar[String(name)]
+    const n = String(name)
+    const header = serializeCookie(n, '', { ...options, maxAge: 0, expires: new Date(0) })
+    dropNamed(n)
+    bag.push(['Set-Cookie', header])
+    delete jar[n]
   }
   return jar as CookieJar
 }
@@ -277,139 +334,16 @@ export function cookies(event: any): CookieJar {
  *   - It does not grow: a cookie is 4 KB for the whole header.
  *   - It survives a restart and works across instances without a store.
  *
- * HMAC-SHA256 is implemented below rather than imported, because this module is
- * bundled for a Node target and also type-checked in projects where `node:crypto`
- * is not resolvable. It is compared against `node:crypto` in the test suite —
- * a home-made MAC that disagrees with the real one is the worst possible bug
- * here, so the agreement is measured, not assumed.
+ * `node:crypto` rather than a hand-written MAC. This module is the Node half of
+ * the runtime (`hydra/server` is refused BY NAME in the client bundle), so the
+ * import always resolves where `session()` can be called; a home-made SHA-256
+ * was ~180 lines to avoid a dependency the same runtime already requires.
  */
-
-const SHA_K = [
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]
-
-function rotr(x: number, n: number): number {
-  return ((x >>> n) | (x << (32 - n))) >>> 0
-}
-
-function sha256(bytes: Uint8Array): Uint8Array {
-  const H = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ]
-  const len = bytes.length
-  const total = (((len + 9) / 64) | 0) * 64 + (((len + 9) % 64) ? 64 : 0)
-  const buf = new Uint8Array(total)
-  buf.set(bytes)
-  buf[len] = 0x80
-  const view = new DataView(buf.buffer)
-  // 64-bit big-endian bit length. The high word is below 2^32 for any message
-  // shorter than 512 MB, which is the only kind that can be signed here.
-  view.setUint32(total - 8, Math.floor(len / 0x20000000), false)
-  view.setUint32(total - 4, (len << 3) >>> 0, false)
-
-  const W = new Uint32Array(64)
-  for (let off = 0; off < total; off += 64) {
-    for (let i = 0; i < 16; i++) W[i] = view.getUint32(off + i * 4, false)
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3)
-      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10)
-      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0
-    }
-    let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7]
-    for (let i = 0; i < 64; i++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
-      const ch = (e & f) ^ (~e & g)
-      const t1 = (h + S1 + ch + SHA_K[i] + W[i]) >>> 0
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
-      const maj = (a & b) ^ (a & c) ^ (b & c)
-      const t2 = (S0 + maj) >>> 0
-      h = g; g = f; f = e
-      e = (d + t1) >>> 0
-      d = c; c = b; b = a
-      a = (t1 + t2) >>> 0
-    }
-    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0
-    H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0
-    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0
-    H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0
-  }
-  const out = new Uint8Array(32)
-  const ov = new DataView(out.buffer)
-  for (let i = 0; i < 8; i++) ov.setUint32(i * 4, H[i], false)
-  return out
-}
-
-function utf8(s: string): Uint8Array {
-  return new TextEncoder().encode(s)
-}
-
-function hmacSha256(key: string, message: string): Uint8Array {
-  let k = utf8(key)
-  if (k.length > 64) k = sha256(k)
-  const ipad = new Uint8Array(64)
-  const opad = new Uint8Array(64)
-  for (let i = 0; i < 64; i++) {
-    const b = i < k.length ? k[i] : 0
-    ipad[i] = b ^ 0x36
-    opad[i] = b ^ 0x5c
-  }
-  const msg = utf8(message)
-  const inner = new Uint8Array(64 + msg.length)
-  inner.set(ipad)
-  inner.set(msg, 64)
-  const innerHash = sha256(inner)
-  const outer = new Uint8Array(96)
-  outer.set(opad)
-  outer.set(innerHash, 64)
-  return sha256(outer)
-}
-
-const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
-
-function b64urlEncode(bytes: Uint8Array): string {
-  let out = ''
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]
-    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0
-    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0
-    out += B64[b0 >> 2]
-    out += B64[((b0 & 0x03) << 4) | (b1 >> 4)]
-    if (i + 1 < bytes.length) out += B64[((b1 & 0x0f) << 2) | (b2 >> 6)]
-    if (i + 2 < bytes.length) out += B64[b2 & 0x3f]
-  }
-  return out
-}
-
-function b64urlDecode(text: string): Uint8Array | null {
-  const clean = String(text).replace(/=+$/, '')
-  if (!/^[A-Za-z0-9_-]*$/.test(clean)) return null
-  const out = new Uint8Array(Math.floor((clean.length * 3) / 4))
-  let o = 0
-  let acc = 0
-  let bits = 0
-  for (const ch of clean) {
-    const v = B64.indexOf(ch)
-    if (v === -1) return null
-    acc = (acc << 6) | v
-    bits += 6
-    if (bits >= 8) {
-      bits -= 8
-      out[o++] = (acc >> bits) & 0xff
-    }
-  }
-  return out.subarray(0, o)
-}
 
 /** `sign(value, secret)` — `value.signature`, both base64url. */
 export function sign(value: string, secret: string): string {
-  return `${b64urlEncode(utf8(value))}.${b64urlEncode(hmacSha256(secret, value))}`
+  const mac = createHmac('sha256', secret).update(value, 'utf8').digest()
+  return `${Buffer.from(value, 'utf8').toString('base64url')}.${mac.toString('base64url')}`
 }
 
 /** `unsign(signed, secret)` — the value, or `null`. Never throws on a forgery. */
@@ -420,18 +354,16 @@ export function unsign(signed: string, secret: string): string | null {
   // and refusing to verify what this module itself produced is the kind of
   // asymmetry that shows up as "one request had no session".
   if (dot < 0) return null
-  const payload = b64urlDecode(signed.slice(0, dot))
-  const mac = b64urlDecode(signed.slice(dot + 1))
-  if (!payload || !mac) return null
-  const raw = new TextDecoder().decode(payload)
-  const expected = hmacSha256(secret, raw)
-  if (expected.length !== mac.length) return null
-  // Length-independent comparison is not the point here (a network attacker
-  // cannot see per-byte timing over an HTTP response), but an early return on
-  // the first differing byte is a habit worth not having in a MAC check.
-  let diff = 0
-  for (let i = 0; i < expected.length; i++) diff |= expected[i] ^ mac[i]
-  return diff === 0 ? raw : null
+  const payloadB64 = signed.slice(0, dot)
+  const macB64 = signed.slice(dot + 1)
+  // Reject anything that is not base64url before decoding: Node's decoder skips
+  // invalid characters, which would make differently-spelled tokens verify to
+  // the same value. A SHA-256 MAC is always 43 base64url characters.
+  if (!/^[A-Za-z0-9_-]*$/.test(payloadB64) || !/^[A-Za-z0-9_-]{43}$/.test(macB64)) return null
+  const mac = Buffer.from(macB64, 'base64url')
+  const raw = Buffer.from(payloadB64, 'base64url').toString('utf8')
+  const expected = createHmac('sha256', secret).update(raw, 'utf8').digest()
+  return timingSafeEqual(expected, mac) ? raw : null
 }
 
 export interface SessionOptions {

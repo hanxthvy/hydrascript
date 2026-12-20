@@ -4,11 +4,10 @@
  *
  * Three things here are worth a test rather than a demonstration:
  *
- *   1. The HMAC-SHA256 in `runtime/server.ts` is hand-written (no `node:crypto`
- *      import, so the runtime stays dependency-free and bundleable). A MAC that
- *      disagrees with the real one is the worst bug this file could have, so it
- *      is compared against `node:crypto` for several message lengths, including
- *      the block boundary at 64 bytes.
+ *   1. `sign`/`unsign` are `node:crypto` HMAC-SHA256, and the bytes are compared
+ *      against a `createHmac` call over the same messages — several lengths,
+ *      including the block boundary at 64 bytes — so a swap of the signing
+ *      primitive cannot pass silently.
  *   2. A `.hys` file reads a session with `s.get("user")`, which the compiler
  *      rewrites to a dict read. The values therefore have to be OWN PROPERTIES
  *      of the object, not entries behind a closure — that was a real bug found
@@ -48,7 +47,7 @@ const runtime = await (async () => {
   return import(pathToFileURL(outfile).href);
 })();
 
-const { cookies, session, sign, unsign, set_header } = runtime;
+const { cookies, session, sign, unsign, set_header, revalidate } = runtime;
 const { newHeaderBag, flushHeaderBag, noteHeader } = await import('./headers-out.mjs');
 
 /** A response double: records what a real node response would have been told. */
@@ -187,4 +186,45 @@ test('set_header(event, …) is the generic door, and lands in the same bag', ()
   const res = fakeRes();
   flushHeaderBag(res, event._headers, 200);
   assert.equal(res.headers['X-Thing'], 'yes');
+});
+
+test('a cookie name, path or domain that would add an attribute is refused', () => {
+  const jar = cookies({ headers: {} });
+  // A CRLF in the name split the header into two. Verified against the pre-fix
+  // code: `jar.set('a\r\nX-Injected: 1', 'v')` produced two response headers.
+  assert.throws(() => jar.set('a\r\nX-Injected: 1', 'v'), /not a valid cookie name/);
+  assert.throws(() => jar.set('has space', 'v'), /not a valid cookie name/);
+  // `path` is not encoded, so `; Domain=` in it appends a real attribute and
+  // makes the cookie readable by a sibling origin (cookie tossing).
+  assert.throws(() => jar.set('ok', 'v', { path: '/p; Domain=evil.com' }), /cookie Path/);
+  assert.throws(() => jar.set('ok', 'v', { domain: 'evil.com; HttpOnly' }), /cookie Domain/);
+  assert.throws(() => jar.set('ok', 'v', { domain: 'a\r\nb' }), /cookie Domain/);
+  // The VALUE is percent-encoded, so it stays legal and round-trips.
+  const event = { headers: {} };
+  cookies(event).set('n', 'a b;c=d');
+  assert.match(event._headers[0][1], /^n=a%20b%3Bc%3Dd; /);
+});
+
+test('set_header refuses a bad name or a CR/LF, where the handler wrote it', () => {
+  assert.throws(() => set_header({}, 'Bad Name', '1'), /not a valid header name/);
+  assert.throws(() => set_header({}, 'X-Ok', 'a\r\nInjected: 1'), /CR, LF or NUL/);
+});
+
+test('the cookie jar has no prototype, so `constructor` is data and not a method', () => {
+  const jar = cookies({ headers: { cookie: 'constructor=x; toString=y; sid=z' } });
+  assert.equal(jar.constructor, 'x');
+  assert.equal(jar.toString, 'y');
+  assert.equal(jar.get('sid'), 'z', 'get() still reads the own value');
+  assert.ok('sid' in jar);
+  assert.deepEqual(jar.all(), { constructor: 'x', toString: 'y', sid: 'z' });
+});
+
+test('revalidate() clamps a page’s request to one year', () => {
+  const event = { cache: { seconds: 0, tags: [] } };
+  revalidate(event, 315360000);
+  assert.equal(event.cache.seconds, 60 * 60 * 24 * 365);
+  revalidate(event, 60);
+  assert.equal(event.cache.seconds, 60);
+  revalidate(event, -5);
+  assert.equal(event.cache.seconds, 0);
 });
