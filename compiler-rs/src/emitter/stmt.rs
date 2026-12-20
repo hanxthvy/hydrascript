@@ -4,7 +4,7 @@ use crate::ast::{Kind, Node, Param};
 use crate::error::CompileError;
 
 use super::*;
-use super::imports::import_shapes_as_default;
+use super::imports::{import_line, import_shapes_as_default, map_interface_line};
 
 impl Emitter {
     pub fn stmt(&mut self, s: &Node) -> Result<(), CompileError> {
@@ -601,61 +601,26 @@ impl Emitter {
                 self.w("}");
             }
             Kind::Import { from, names } => {
-                if let Some(f) = from {
-                    if names.is_empty() {
-                        self.imports.insert(format!("import '{}';", f));
-                    } else if names.len() == 1 && names[0].starts_with("* as ") {
-                        self.imports
-                            .insert(format!("import {} from '{}';", names[0], f));
-                    } else if names.len() == 1
-                        && (crate::hx_target::asset_import(f)
-                            || import_shapes_as_default(f, self.base_dir.as_deref()))
-                    {
-                        // A module with only a default export — an asset, or a
-                        // React component written `export default` — can never
-                        // satisfy a named import. `from "./X.tsx" import X` has
-                        // to become `import X from './X.tsx'`, or the build fails
-                        // with `No matching export in "./X.tsx" for import "X"`.
-                        // See `asset_import` and `import_shapes_as_default`.
-                        self.imports
-                            .insert(format!("import {} from '{}';", names[0], f));
-                    } else {
-                        self.imports.insert(format!(
-                            "import {{ {} }} from '{}';",
-                            names.join(", "),
-                            f
-                        ));
-                    }
-                } else {
-                    self.imports
-                        .insert(format!("import {} from 'hydra';", names.join(", ")));
-                }
+                let line = import_line(
+                    from.as_deref(),
+                    names,
+                    crate::hx_target::asset_import,
+                    |spec| import_shapes_as_default(spec, self.base_dir.as_deref()),
+                );
+                self.imports.insert(line);
             }
             Kind::Interface { name, body } => {
                 self.w(&format!("export interface {} {{", name));
                 for line in body.lines() {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        // Map Python types to TypeScript in interface fields
-                        let mapped = trimmed
-                            .replace(": str", ": string")
-                            .replace(": int", ": number")
-                            .replace(": float", ": number")
-                            .replace(": bool", ": boolean")
-                            .replace(": None", ": null")
-                            .replace(": Any", ": any")
-                            .replace(": list", ": Array")
-                            .replace(": dict", ": Record");
-                        self.w(&format!("  {};", mapped));
+                        self.w(&format!("  {};", map_interface_line(trimmed)));
                     }
                 }
                 self.w("}");
             }
             Kind::TypeAlias { name, body } => {
                 self.w(&format!("export type {} = {};", name, body));
-            }
-            Kind::RawTS(text) => {
-                self.w(text);
             }
             _ => {}
         }

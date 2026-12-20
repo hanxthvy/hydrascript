@@ -355,6 +355,19 @@ pub fn lex_collect(src: &str) -> (Vec<Token>, Vec<CompileError>) {
                 // program holding a bitmask, a color or a CRC table was quietly
                 // computing with zeros. A wrong number is worse than a rejected one:
                 // decimal and binary literals fail loudly, this did not.
+                // A number literal must end at a delimiter: `1.2.3`, `123abc`,
+                // `0x`, `0b2` and `1e` are errors, not a truncated value plus a
+                // stray token. Truncation compiled `1.2.3` to `const x = 1.2.3;`
+                // and reported success.
+                let bad_number = |end: usize| CompileError::new(
+                    format!("invalid number literal `{}`", &raw[start..end.min(raw.len())]),
+                    line_no,
+                    start,
+                    shared.clone(),
+                )
+                .with_hint("numbers are decimal, 0x hex, 0b binary or 0o octal, with at most one `.` and a digit after `e`");
+
+                // Radix prefixes: `0x` / `0b` / `0o`.
                 if bytes[end] == b'0' && end + 1 < bytes.len() {
                     let radix = match bytes[end + 1] {
                         b'x' | b'X' => Some(16u32),
@@ -368,28 +381,46 @@ pub fn lex_collect(src: &str) -> (Vec<Token>, Vec<CompileError>) {
                         while end < bytes.len() && digit_in_radix(bytes[end], base) {
                             end += 1;
                         }
-                        if end > digits_start {
-                            out.push(Token {
-                                ty: TokType::Number,
-                                value: raw[start..end].to_string(),
-                                line: line_no,
-                                col: start,
-                            });
-                            pos = end;
+                        // `0x` alone, or `0x1g`: not a number literal.
+                        let trailing_bad = end < bytes.len()
+                            && (is_ident_cont(raw[end..].chars().next().unwrap_or('\0'))
+                                || bytes[end] == b'.');
+                        if end == digits_start || trailing_bad {
+                            let mut skip = end;
+                            while skip < bytes.len()
+                                && (is_ident_cont(raw[skip..].chars().next().unwrap_or('\0'))
+                                    || bytes[skip] == b'.')
+                            {
+                                skip += raw[skip..].chars().next().map_or(1, char::len_utf8);
+                            }
+                            errors.push(bad_number(skip));
+                            pos = skip;
                             continue;
                         }
-                        // `0x` with no digits is not a number; fall through so the
-                        // `0` is lexed normally and the rest reports itself.
-                        end = pos;
+                        out.push(Token {
+                            ty: TokType::Number,
+                            value: raw[start..end].to_string(),
+                            line: line_no,
+                            col: start,
+                        });
+                        pos = end;
+                        continue;
                     }
                 }
-                while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
                     end += 1;
                 }
-                // An exponent is part of the literal: `1e3`, `1.5E-2`. Without
-                // this, `1e3` lexed as the number `1` followed by the identifier
-                // `e3`, so `x = 1e3` was a parse error — the one form of a
-                // float literal a scientist types first.
+                // At most one fractional part; a second `.` (`1.2.3`) is caught
+                // by the delimiter check below.
+                if end < bytes.len() && bytes[end] == b'.' {
+                    end += 1;
+                    while end < bytes.len() && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                }
+                // An exponent is part of the literal: `1e3`, `1.5E-2`. It needs
+                // at least one digit; `1e` is an error, not the number `1` plus
+                // the identifier `e`.
                 if end < bytes.len() && (bytes[end] == b'e' || bytes[end] == b'E') {
                     let mut p = end + 1;
                     if p < bytes.len() && (bytes[p] == b'+' || bytes[p] == b'-') {
@@ -399,11 +430,35 @@ pub fn lex_collect(src: &str) -> (Vec<Token>, Vec<CompileError>) {
                     while p < bytes.len() && bytes[p].is_ascii_digit() {
                         p += 1;
                     }
-                    // `1e` with no exponent digits is not a number; leave it so
-                    // the reader reports the identifier it actually is.
-                    if p > digits_from {
-                        end = p;
+                    if p == digits_from {
+                        let mut skip = p;
+                        while skip < bytes.len()
+                            && (is_ident_cont(raw[skip..].chars().next().unwrap_or('\0'))
+                                || bytes[skip] == b'.')
+                        {
+                            skip += raw[skip..].chars().next().map_or(1, char::len_utf8);
+                        }
+                        errors.push(bad_number(skip));
+                        pos = skip;
+                        continue;
                     }
+                    end = p;
+                }
+                // `1.2.3`, `123abc`: the literal ran into more characters.
+                if end < bytes.len()
+                    && (is_ident_cont(raw[end..].chars().next().unwrap_or('\0'))
+                        || bytes[end] == b'.')
+                {
+                    let mut skip = end;
+                    while skip < bytes.len()
+                        && (is_ident_cont(raw[skip..].chars().next().unwrap_or('\0'))
+                            || bytes[skip] == b'.')
+                    {
+                        skip += raw[skip..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    errors.push(bad_number(skip));
+                    pos = skip;
+                    continue;
                 }
 
                 out.push(Token {

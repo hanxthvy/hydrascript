@@ -698,37 +698,12 @@ impl JsEmitter {
                         }
                     }
                 }
-                if let Some(f) = from {
-                    let mod_name = if f == "hydra_js" {
-                        "hydra"
-                    } else {
-                        f.as_str()
-                    };
-                    if names.is_empty() {
-                        self.imports.insert(format!("import '{}';", mod_name));
-                    } else if names.len() == 1 && names[0].starts_with("* as ") {
-                        self.imports
-                            .insert(format!("import {} from '{}';", names[0], mod_name));
-                    } else if asset_import(mod_name) && names.len() == 1 {
-                        // Asset modules (bundlers: esbuild `file` loader, webpack
-                        // asset modules, vite assets) expose a single DEFAULT
-                        // export — never a named one. `from "./logo.svg" import
-                        // logo` must emit `import logo from './logo.svg'`, or the
-                        // build dies with `No matching export in "logo.svg" for
-                        // import "logo"`.
-                        self.imports
-                            .insert(format!("import {} from '{}';", names[0], mod_name));
-                    } else {
-                        self.imports.insert(format!(
-                            "import {{ {} }} from '{}';",
-                            names.join(", "),
-                            mod_name
-                        ));
-                    }
-                } else {
-                    self.imports
-                        .insert(format!("import {} from 'hydra';", names.join(", ")));
-                }
+                self.imports.insert(crate::emitter::import_line(
+                    from.as_deref(),
+                    names,
+                    asset_import,
+                    |_| false,
+                ));
             }
             // These two only make sense with a component tree.
             Kind::Component { name, .. } => {

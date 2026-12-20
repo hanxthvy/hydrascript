@@ -1,5 +1,95 @@
 //! Import resolution: which specifier a name came from, and its parameter list.
 
+/// Build the `import ... from '...'` line for one `Kind::Import`.
+///
+/// The one place that shapes an import: the four copies that used to live in
+/// the `.hyx` and `.hys` emitters had already drifted. Also the one place that
+/// rejects a specifier that would break out of the single-quoted string —
+/// `from "a'; globalThis.pwned=1; '" import x` emitted a top-level statement on
+/// both targets.
+///
+/// `is_asset` and `is_default_only` are the two resolution questions the two
+/// emitters answer differently; everything else is shape.
+pub(crate) fn import_line(
+    from: Option<&str>,
+    names: &[String],
+    is_asset: impl Fn(&str) -> bool,
+    is_default_only: impl Fn(&str) -> bool,
+) -> String {
+    let Some(spec) = from else {
+        return format!("import {} from 'hydra';", names.join(", "));
+    };
+    // `hydra_js` is the `.hys` spelling of the runtime package.
+    let mod_name = if spec == "hydra_js" { "hydra" } else { spec };
+    let safe = safe_specifier(mod_name);
+    if names.is_empty() {
+        return format!("import '{safe}';");
+    }
+    let binding = names.join(", ");
+    if names.len() == 1 && names[0].starts_with("* as ") {
+        return format!("import {binding} from '{safe}';");
+    }
+    if names.len() == 1 && (is_asset(mod_name) || is_default_only(mod_name)) {
+        return format!("import {binding} from '{safe}';");
+    }
+    format!("import {{ {binding} }} from '{safe}';")
+}
+
+/// The specifier as it can appear inside the single quotes of an `import`, or
+/// a visible marker when it cannot.
+///
+/// A specifier comes from a string literal in the source, so it can contain any
+/// character that is legal inside that literal — including a quote that would
+/// end the emitted `'...'` early and turn the rest into code. Escape rather
+/// than reject: a path with a backslash (`C:\app\lib`) is a legitimate spec on
+/// Windows, and escaping keeps that working while making every character inert.
+fn safe_specifier(spec: &str) -> String {
+    let mut out = String::with_capacity(spec.len());
+    for c in spec.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Map the Python type names in one `interface` field line.
+///
+/// Whole bare identifiers only: the old `.replace(": str", ": string")` chain
+/// turned `a: string` into `a : stringing;`. Handles `name?: type` and
+/// `name: type`; anything else passes through unchanged.
+pub(crate) fn map_interface_line(line: &str) -> String {
+    let Some((name, ty)) = line.split_once(':') else {
+        return line.to_string();
+    };
+    // A union (`str | None`) maps part by part; anything with brackets or
+    // generics is left exactly as written.
+    let parts: Vec<String> = ty
+        .split('|')
+        .map(|p| {
+            let t = p.trim();
+            let mapped = match t {
+                "str" => "string",
+                "int" | "float" => "number",
+                "bool" => "boolean",
+                "None" => "null",
+                "Any" => "any",
+                "list" => "any[]",
+                "dict" => "Record<string, any>",
+                other => other,
+            };
+            mapped.to_string()
+        })
+        .collect();
+    format!("{}: {}", name.trim(), parts.join(" | "))
+}
+
 
 
 pub(super) fn import_shapes_as_default(spec: &str, base_dir: Option<&std::path::Path>) -> bool {
@@ -11,6 +101,12 @@ pub(super) fn import_shapes_as_default(spec: &str, base_dir: Option<&std::path::
         return false;
     }
     let base = dir.join(spec);
+    // Same guard as `imported_fn_params`: stay inside the source tree, and
+    // never read a device, FIFO or huge file. Without it `from "../dev/zero"
+    // import x` blocked the build forever.
+    let Ok(base_real) = std::fs::canonicalize(dir) else {
+        return false;
+    };
     const EXTS: &[&str] = &["", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".hyx", ".hys"];
     for ext in EXTS {
         let candidate = if ext.is_empty() {
@@ -18,7 +114,19 @@ pub(super) fn import_shapes_as_default(spec: &str, base_dir: Option<&std::path::
         } else {
             std::path::PathBuf::from(format!("{}{}", base.display(), ext))
         };
-        let source = match std::fs::read_to_string(&candidate) {
+        let Ok(real) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !real.starts_with(&base_real) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&real) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            continue;
+        }
+        let source = match std::fs::read_to_string(&real) {
             Ok(s) => s,
             Err(_) => continue,
         };

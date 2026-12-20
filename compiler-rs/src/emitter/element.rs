@@ -17,7 +17,7 @@ impl Emitter {
             }
             Kind::Tree { .. } => self.tree(s, ind),
             Kind::ExprStmt(e) => match &e.kind {
-                Kind::Str { value, is_f: false } => Ok(value[1..value.len() - 1].to_string()),
+                Kind::Str(value) => Ok(jsx_text(&value[1..value.len() - 1])),
                 Kind::Num(v) => Ok(v.clone()),
                 Kind::Call { func, args, kwargs } if self.is_element_call(func) => {
                     self.jsx_inline(func, args, kwargs)
@@ -238,9 +238,10 @@ impl Emitter {
         let mut inner = String::new();
         for k in non_spread_args {
             match &k.kind {
-                Kind::Str { value, is_f: false } => {
-                    // Strip quotes for plain text children inside JSX.
-                    inner.push_str(&value[1..value.len() - 1]);
+                Kind::Str(value) => {
+                    // Strip quotes for plain text children inside JSX, then escape
+                    // markup and expression braces: they are TEXT here.
+                    inner.push_str(&jsx_text(&value[1..value.len() - 1]));
                 }
                 Kind::Num(v) => inner.push_str(v),
                 _ => {
@@ -252,6 +253,47 @@ impl Emitter {
         }
         Ok(format!("<{}{}>{}</{}>", tag, a, inner, tag))
     }
+}
+
+/// Escape one literal body for JSX TEXT.
+///
+/// `<`, `>` and `{` would otherwise be read as markup or as an expression
+/// container, and `&` starts an entity. The backslash escapes are resolved
+/// first, so `"a\"b"` is one text run with a quote in it.
+pub(super) fn jsx_text(body: &str) -> String {
+    let body = crate::fstr::unescape_literal(body);
+    let mut out = String::with_capacity(body.len());
+    for c in body.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '{' => out.push_str("&#123;"),
+            '}' => out.push_str("&#125;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Escape one literal body for a double-quoted JSX ATTRIBUTE.
+///
+/// A `"` closes the attribute and the rest is parsed as more attributes —
+/// `title="x\" onMouseOver=\"alert(1)"` injected a handler. `&` starts an
+/// entity. The literal's own backslash escapes are resolved first, so
+/// `a\"b` becomes one attribute containing a quote, not a backslash.
+pub(super) fn jsx_attr(body: &str) -> String {
+    let body = crate::fstr::unescape_literal(body);
+    let mut out = String::with_capacity(body.len());
+    for c in body.chars() {
+        match c {
+            '"' => out.push_str("&quot;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// True when a component body renders `slot` anywhere — including inside the

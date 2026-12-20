@@ -125,15 +125,11 @@ pub enum Kind {
         name: String,
         body: String,
     },
-    /// Raw TypeScript/JavaScript passthrough — lines starting with `@raw`.
-    RawTS(String),
-
     // ---- expressions
     Name(String),
-    Str {
-        value: String,
-        is_f: bool,
-    },
+    /// A string literal, quotes and escapes included: the emitter writes it out
+    /// verbatim. An f-string is `FString`, so this never needs a flag for one.
+    Str(String),
     /// A parsed f-string. The interpolation is compiled, not copied — otherwise
     /// `f"{'a' if x else 'b'}"` would leak Python syntax into the JS output.
     FString(Vec<FPart>),
