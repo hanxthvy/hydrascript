@@ -537,6 +537,9 @@ npm install -g hydrascript
 
 # Jalankan sekali tanpa memasang
 npx hydrascript init myapp
+
+# Atau bentuk `npm create`, yang sekaligus install dependensi dan `git init`
+npm create hydrascript@latest my-app -- --template=blog
 ```
 
 Paketnya ada di registry npm, dan nama paket berbeda dari nama perintah, itu

@@ -318,6 +318,14 @@ jobs:
           echo "publishing $(node -p "require('./package.json').name + '@' + require('./package.json').version") as dist-tag '$TAG'"
           npm publish --provenance --access public --tag "$TAG"
 
+      # After the root package, because it depends on `hydrascript@^<version>`
+      # being on the registry first. Same tag, same version, no separate release
+      # cycle: `npm create hydrascript@latest` fetches this package.
+      - name: Publish create-hydrascript
+        if: ${{ !inputs.dry_run }}
+        working-directory: create-hydrascript
+        run: npm publish --provenance --access public --tag "${{ inputs.tag || 'latest' }}"
+
       - name: Dry run (no upload)
         if: ${{ inputs.dry_run }}
         run: npm publish --dry-run --access public

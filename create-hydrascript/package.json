@@ -1,0 +1,27 @@
+{
+  "name": "create-hydrascript",
+  "version": "0.16.1",
+  "description": "Scaffold a HydraScript project: npm create hydrascript@latest my-app",
+  "type": "module",
+  "bin": {
+    "create-hydrascript": "./index.mjs"
+  },
+  "files": [
+    "index.mjs"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "hydrascript": "^0.16.1"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hanxthvy/hydrascript.git",
+    "directory": "create-hydrascript"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
