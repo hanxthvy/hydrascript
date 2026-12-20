@@ -253,8 +253,8 @@ use crate::error::CompileError;
         match e.kind {
             Kind::Ternary { test, body, orelse } => {
                 assert!(matches!(test.kind, Kind::Name(ref n) if n == "a"));
-                assert!(matches!(body.kind, Kind::Str { .. }));
-                assert!(matches!(orelse.kind, Kind::Str { .. }));
+                assert!(matches!(body.kind, Kind::Str(_)));
+                assert!(matches!(orelse.kind, Kind::Str(_)));
             }
             other => panic!("got {:?}", other),
         }
@@ -800,7 +800,7 @@ use crate::error::CompileError;
                     }
                     other => panic!("expected OptAttr, got {:?}", other),
                 }
-                assert!(matches!(right.kind, Kind::Str { .. }));
+                assert!(matches!(right.kind, Kind::Str(_)));
             }
             other => panic!("expected Bin with ??, got {:?}", other),
         }

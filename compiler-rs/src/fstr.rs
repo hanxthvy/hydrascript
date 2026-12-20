@@ -187,11 +187,6 @@ pub fn translate(spec_str: &str, expr: &str) -> Result<String, String> {
         };
     }
 
-    if out.contains("py_fixed(") || out.contains("py_group(") {
-        // The generated import is collected by the caller from what the
-        // expression contains, exactly like the other runtime helpers.
-    }
-
     if parsed.sign_plus {
         // A negative number already carries its sign.
         out = format!("(({} ) >= 0 ? '+' : '') + String({})", expr, out);
@@ -270,35 +265,38 @@ fn pad(expr: String, fill: char, align: Option<char>, width: usize) -> String {
     )
 }
 
-/// The spec as written, for a message when the caller only has a parsed `Spec`.
-pub fn render_spec(spec: &Spec) -> String {
-    let mut s = String::new();
-    if let Some(f) = spec.fill {
-        s.push(f);
+/// Resolve the backslash escapes of one literal run.
+///
+/// A plain string keeps its escapes until the emitter writes them back out
+/// verbatim, so `"a\nb"` round-trips. An f-string's literal runs are escapes in
+/// the SOURCE that the emitter must not re-escape, or `f"a\nb"` carried a
+/// backslash and an `n` instead of a newline. Unknown escapes keep the
+/// backslash, which is what Python does for `\d` in a non-raw string.
+pub fn unescape_literal(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
     }
-    if let Some(a) = spec.align {
-        s.push(a);
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some(other @ ('\\' | '"' | '\'' | '`' | '$' | '{' | '}')) => out.push(other),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
     }
-    if spec.sign_plus {
-        s.push('+');
-    }
-    if spec.zero_pad {
-        s.push('0');
-    }
-    if let Some(w) = spec.width {
-        s.push_str(&w.to_string());
-    }
-    if spec.group {
-        s.push(',');
-    }
-    if let Some(p) = spec.precision {
-        s.push('.');
-        s.push_str(&p.to_string());
-    }
-    if let Some(t) = spec.ty {
-        s.push(t);
-    }
-    s
+    out
 }
 
 #[cfg(test)]

@@ -171,6 +171,8 @@ impl Parser {
                 op = "is not".to_string();
             }
             let r = self.additive()?;
+            let (line, col) = (operands[0].line, operands[0].col);
+            self.chain_step(line, col)?;
 
             if membership {
                 let (line, col) = (operands[operands.len() - 1].line, operands[operands.len() - 1].col);
@@ -241,13 +243,17 @@ impl Parser {
 
     #[inline(always)]
     pub(super) fn power(&mut self) -> PResult<Node> {
-        // Python's `**` is right-associative and binds tighter than unary minus
-        // on the right: `-2 ** 2` is `-(2 ** 2)`, and `2 ** 3 ** 2` is `2 ** (3 ** 2)`.
-        // JS `Math.pow` has neither property, so the call form carries it.
-        let base = self.unary()?;
+        // Python's `**` is right-associative and binds tighter than unary minus:
+        // `-2 ** 2` is `-(2 ** 2)`, and `2 ** 3 ** 2` is `2 ** (3 ** 2)`.
+        // `unary()` routes a bare operand here, so the sign is applied AFTER
+        // the power call.
+        let base = self.postfix()?;
         if self.cur().ty == TokType::Op && self.cur().value == "**" {
+            self.enter_depth()?;
             self.i += 1;
-            let exp = self.power()?;
+            let exp = self.unary();
+            self.leave_depth();
+            let exp = exp?;
             let (line, col) = (base.line, base.col);
             return Ok(Node::new(
                 Kind::Call {
@@ -264,13 +270,13 @@ impl Parser {
 
     #[inline(always)]
     pub(super) fn multiplicative(&mut self) -> PResult<Node> {
-        let mut n = self.power()?;
+        let mut n = self.unary()?;
         while self.cur().ty == TokType::Op
             && matches!(self.cur().value.as_str(), "*" | "/" | "%" | "//")
         {
             let raw = self.cur().value.clone();
             self.i += 1;
-            let r = self.power()?;
+            let r = self.unary()?;
             // `//` is floor division; JS `/` truncates toward zero, which is a
             // different answer for negatives, so it goes through Math.floor.
             let op = if raw == "//" { "floordiv".to_string() } else { raw };
@@ -327,19 +333,21 @@ impl Parser {
         }
         // typeof operator — pass through to JS
         if self.cur().ty == TokType::Ident && self.cur().value == "typeof" {
+            self.enter_depth()?;
             let t = self.cur().clone();
             self.i += 1;
-            let v = self.unary()?;
+            let v = self.unary();
+            self.leave_depth();
             return Ok(Node::new(
                 Kind::Unary {
                     op: "typeof ".into(),
-                    operand: Box::new(v),
+                    operand: Box::new(v?),
                 },
                 t.line,
                 t.col,
             ));
         }
-        self.postfix()
+        self.power()
     }
 
     #[inline(always)]
@@ -649,10 +657,7 @@ impl Parser {
             TokType::String => {
                 self.i += 1;
                 Ok(Node::new(
-                    Kind::Str {
-                        value: t.value,
-                        is_f: false,
-                    },
+                    Kind::Str(t.value),
                     t.line,
                     t.col,
                 ))
@@ -950,6 +955,13 @@ impl Parser {
 
     /// Python type annotation -> TypeScript type string.
     pub(super) fn type_expr(&mut self) -> PResult<String> {
+        self.enter_depth()?;
+        let r = self.type_expr_inner();
+        self.leave_depth();
+        r
+    }
+
+    fn type_expr_inner(&mut self) -> PResult<String> {
         let map = |s: &str| -> String {
             match s {
                 "str" => "string".into(),
@@ -1088,7 +1100,7 @@ impl Parser {
                         .with_hint("close the expression with '}'"));
                     }
                     if !lit.is_empty() {
-                        parts.push(FPart::Lit(std::mem::take(&mut lit)));
+                        parts.push(FPart::Lit(crate::fstr::unescape_literal(&std::mem::take(&mut lit))));
                     }
                     let expr_src: String = chars[start..j].iter().collect();
                     // Python allows a format spec and a conversion after the
@@ -1096,6 +1108,17 @@ impl Parser {
                     // happens here, on the raw text, so a `:` inside a dict
                     // literal or a lambda inside `{}` is not mistaken for one.
                     let (value_src, conv, spec_src) = Self::split_placeholder(&expr_src);
+                    if let Some(c) = conv {
+                        if !matches!(c, 'r' | 's' | 'a') {
+                            return Err(CompileError::new(
+                                format!("unknown f-string conversion `!{c}`"),
+                                tok.line,
+                                tok.col,
+                                self.src.clone(),
+                            )
+                            .with_hint("use !r, !s or !a"));
+                        }
+                    }
                     let value_trimmed = value_src.trim().to_string();
                     if value_trimmed.is_empty() {
                         return Err(CompileError::new(
@@ -1126,7 +1149,7 @@ impl Parser {
             }
         }
         if !lit.is_empty() {
-            parts.push(FPart::Lit(lit));
+            parts.push(FPart::Lit(crate::fstr::unescape_literal(&lit)));
         }
         Ok(parts)
     }

@@ -85,9 +85,12 @@ fn test_lexer_inconsistent_indent_error() {
 
 #[test]
 fn test_lexer_string_escapes() {
+    // The literal's escapes are resolved when it is written as JSX TEXT. It
+    // used to be copied with its backslashes, so `<div>a\"b\\c</div>` was not
+    // the text the author wrote.
     let src = "component A():\n    div: \"a\\\"b\\\\c\"\n";
     let out = comp(src);
-    assert_contains(&out, &["a\\\"b\\\\c"]);
+    assert_contains(&out, &["<div>a\"b\\c</div>"]);
 }
 
 #[test]

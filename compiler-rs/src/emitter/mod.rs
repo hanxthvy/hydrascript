@@ -310,6 +310,7 @@ mod veil;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use imports::import_line;
 pub use imports::imported_fn_params_for_hx;
 pub use model::Emitter;
 pub use names::{free_func, prop_map, py_cond, python_base_class, str_method};

@@ -235,35 +235,12 @@ impl Emitter {
 
         for s in body {
             if let Kind::Import { from, names } = &s.kind {
-                if let Some(f) = from {
-                    if names.is_empty() {
-                        self.imports.insert(format!("import '{}';", f));
-                    } else if names.len() == 1 && names[0].starts_with("* as ") {
-                        self.imports
-                            .insert(format!("import {} from '{}';", names[0], f));
-                    } else if names.len() == 1
-                        && (crate::hx_target::asset_import(f)
-                            || import_shapes_as_default(f, self.base_dir.as_deref()))
-                    {
-                        // A module with only a default export — an asset, or a
-                        // React component written `export default` — can never
-                        // satisfy a named import. `from "./X.tsx" import X` has
-                        // to become `import X from './X.tsx'`, or the build fails
-                        // with `No matching export in "./X.tsx" for import "X"`.
-                        // See `asset_import` and `import_shapes_as_default`.
-                        self.imports
-                            .insert(format!("import {} from '{}';", names[0], f));
-                    } else {
-                        self.imports.insert(format!(
-                            "import {{ {} }} from '{}';",
-                            names.join(", "),
-                            f
-                        ));
-                    }
-                } else {
-                    self.imports
-                        .insert(format!("import {} from 'hydra';", names.join(", ")));
-                }
+                self.imports.insert(import_line(
+                    from.as_deref(),
+                    names,
+                    crate::hx_target::asset_import,
+                    |spec| import_shapes_as_default(spec, self.base_dir.as_deref()),
+                ));
             }
         }
 
@@ -294,7 +271,14 @@ impl Emitter {
                 // and that needs a set, not a signature table.
                 if let Kind::Import { from, names } = &st.kind {
                     for n in names {
-                        let bare = n.trim_start_matches("* as ").trim();
+                        // `f as g` binds `g`: registering the raw `"f as g"` left
+                        // `g()` unregistered, so the call was emitted as JSX.
+                        let bare = n
+                            .trim_start_matches("* as ")
+                            .rsplit(" as ")
+                            .next()
+                            .unwrap_or(n)
+                            .trim();
                         // Only a LOWERCASE imported name is a call. An uppercase one is a
                         // component, and `Header(on_nav=...)` must stay a JSX tag with
                         // props — registering it as a call made the build reject its
@@ -360,6 +344,9 @@ impl Emitter {
         // ponytail: single top-level scope; nested function scopes already push their own
         let top_scope = Scope::scan(body);
         self.push_scope(top_scope);
+        // Python's module scope is ONE scope: `if a: x = 1` then `print(x)` is
+        // legal, and without this the binding was emitted inside the branch.
+        self.hoist_nested_assignments();
 
         for s in body {
             match &s.kind {

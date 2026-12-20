@@ -35,7 +35,7 @@ use crate::ast::{CaseArm, FPart, Kind, Node};
 /// a helper missing from the list is reported as an unbound name.
 pub use crate::generated::RUNTIME_HELPERS;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// A name that resolves without the author binding it.
 ///
@@ -733,7 +733,7 @@ impl Checker {
                     }
                 }
             }
-            Kind::Str { .. }
+            Kind::Str(_)
             | Kind::Num(_)
             | Kind::Bool(_)
             | Kind::Null
@@ -742,8 +742,7 @@ impl Checker {
             | Kind::Continue
             | Kind::Super
             | Kind::SuperMember { .. }
-            | Kind::TemplateLiteral(_)
-            | Kind::RawTS(_)
+                       | Kind::TemplateLiteral(_)
             | Kind::Import { .. }
             | Kind::Interface { .. }
             | Kind::TypeAlias { .. } => {}
@@ -1134,16 +1133,9 @@ fn to_snake(s: &str) -> String {
 }
 
 fn sorted_join(set: &HashSet<String>) -> String {
-    let mut v: Vec<&String> = set.iter().collect();
-    v.sort();
-    let mut s: BTreeMap<&String, ()> = BTreeMap::new();
-    for x in v {
-        s.insert(x, ());
-    }
-    s.keys()
-        .map(|k| k.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut v: Vec<&str> = set.iter().map(String::as_str).collect();
+    v.sort_unstable();
+    v.join(", ")
 }
 
 /// Read `name: type` lines out of an interface body.

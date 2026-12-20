@@ -793,26 +793,49 @@ impl Parser {
         ))
     }
 
+    /// Parse an `elif` chain in a LOOP, not by recursion.
+    ///
+    /// 30 000 `elif`s overflowed the stack before the depth guard could fire,
+    /// because this function never called `enter_depth`. The chain is also a
+    /// left-over shape the emitter recurses through, so only the chain length
+    /// limit applies: the nested `If` nodes are built from the tail up.
     pub(super) fn elif(&mut self) -> PResult<Node> {
-        let t = self.eat(TokType::Kw("elif"))?.clone();
-        let test = self.expr()?;
-        let body = self.block()?;
-        let mut orelse = None;
-        if self.cur().ty == TokType::Kw("elif") {
-            orelse = Some(vec![self.elif()?]);
-        } else if self.cur().ty == TokType::Kw("else") {
-            self.i += 1;
-            orelse = Some(self.block()?);
+        let mut chain: Vec<(usize, usize, Node, Vec<Node>)> = Vec::new();
+        loop {
+            let t = self.eat(TokType::Kw("elif"))?.clone();
+            let test = self.expr()?;
+            let body = self.block()?;
+            chain.push((t.line, t.col, test, body));
+            if self.cur().ty != TokType::Kw("elif") {
+                break;
+            }
+            // Count locally: `expr()` resets `self.chain` for each branch's test,
+            // so `chain_step` would never see the chain grow.
+            if chain.len() >= MAX_CHAIN {
+                return Err(self
+                    .err(format!("expression chain is too long ({MAX_CHAIN} terms)"))
+                    .with_hint("split the chain into named intermediate values"));
+            }
         }
-        Ok(Node::new(
-            Kind::If {
-                test: Box::new(test),
-                body,
-                orelse,
-            },
-            t.line,
-            t.col,
-        ))
+        let mut tail: Option<Vec<Node>> = if self.cur().ty == TokType::Kw("else") {
+            self.i += 1;
+            Some(self.block()?)
+        } else {
+            None
+        };
+        while let Some((line, col, test, body)) = chain.pop() {
+            let node = Node::new(
+                Kind::If {
+                    test: Box::new(test),
+                    body,
+                    orelse: tail.take(),
+                },
+                line,
+                col,
+            );
+            tail = Some(vec![node]);
+        }
+        Ok(tail.and_then(|v| v.into_iter().next()).expect("an elif chain is never empty"))
     }
 
     pub(super) fn for_stmt(&mut self) -> PResult<Node> {

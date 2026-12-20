@@ -10,7 +10,7 @@ use super::*;
 impl JsEmitter {
     pub fn js(&self, n: &Node) -> Result<String, CompileError> {
         match &n.kind {
-            Kind::Str { value, is_f: _ } => Ok(value.clone()),
+            Kind::Str(value) => Ok(value.clone()),
             Kind::FString(parts) => {
                 use crate::ast::FPart;
                 let mut out = String::from("`");
@@ -169,7 +169,7 @@ impl JsEmitter {
                 // the same bound the `+` case above already accepts. A variable
                 // holding a string still emits `*` — detectable statically is not
                 // the same as detectable at all.
-                if op == "*" && matches!(left.kind, Kind::Str { .. } | Kind::List(_) | Kind::Tuple(_)) {
+                if op == "*" && matches!(left.kind, Kind::Str(_) | Kind::List(_) | Kind::Tuple(_)) {
                     self.used_helpers.borrow_mut().insert("py_repeat".into());
                     return Ok(format!("py_repeat({}, {})", l, r));
                 }
@@ -220,7 +220,37 @@ impl JsEmitter {
                 }
                 Ok(format!("({}{})", op, v))
             }
-            Kind::New(inner) => Ok(format!("new {}", self.js(inner)?)),
+            // `new Foo(args)` where Foo is a class declared in this file: the
+            // Call arm already prefixes `new` for class names, so wrapping
+            // again emitted the invalid `new new Foo(args)`. Mirrors the
+            // `.hyx` emitter.
+            Kind::New(inner) => {
+                if let Kind::Call { func, args, kwargs } = &inner.kind {
+                    if let Kind::Name(id) = &func.kind {
+                        if self.class_names.borrow().contains(id) {
+                            let mut all: Vec<String> = args
+                                .iter()
+                                .map(|a| self.js(a))
+                                .collect::<Result<_, _>>()?;
+                            for (k, v) in kwargs {
+                                all.push(format!("{}: {}", k, self.js(v)?));
+                            }
+                            return Ok(format!("new {}({})", id, all.join(", ")));
+                        }
+                    }
+                    let mut all: Vec<String> =
+                        args.iter().map(|a| self.js(a)).collect::<Result<_, _>>()?;
+                    if !kwargs.is_empty() {
+                        let props: Vec<String> = kwargs
+                            .iter()
+                            .map(|(k, v)| Ok(format!("{}: {}", k, self.js(v)?)))
+                            .collect::<Result<_, CompileError>>()?;
+                        all.push(format!("{{ {} }}", props.join(", ")));
+                    }
+                    return Ok(format!("new {}({})", self.js(func)?, all.join(", ")));
+                }
+                Ok(format!("new {}", self.js(inner)?))
+            }
             Kind::OptCall { func, args, kwargs } => {
                 let f = self.js(func)?;
                 let mut all: Vec<String> = Vec::new();
@@ -427,6 +457,15 @@ impl JsEmitter {
                 Ok(res)
             }
             Kind::Call { func, args, kwargs } => {
+                // Render every argument ONCE: the builtin arms used to call
+                // `js()` and then the generic path called it again, which made
+                // emission exponential in nesting depth (see emitter.rs).
+                let rendered: Vec<String> =
+                    args.iter().map(|a| self.js(a)).collect::<Result<_, _>>()?;
+                let rendered_kwargs: Vec<(String, String)> = kwargs
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), self.js(v)?)))
+                    .collect::<Result<Vec<_>, CompileError>>()?;
                 // A runtime exception class: `new ValueError(...)`, and the
                 // name has to be IMPORTED or the emitted code names a global
                 // nothing defines (`ReferenceError: KeyError is not defined`
@@ -435,26 +474,21 @@ impl JsEmitter {
                     if !self.class_names.borrow().contains(id) {
                         if let Some(fix) = crate::emitter::python_base_class(id) {
                             self.used_helpers.borrow_mut().insert(fix);
-                            let bits: Result<Vec<_>, _> =
-                                args.iter().map(|a| self.js(a)).collect();
-                            return Ok(format!("new {}({})", id, bits?.join(", ")));
+                            return Ok(format!("new {}({})", id, rendered.join(", ")));
                         }
                     }
                 }
                 // `Point(1, 2)` constructs in Python; JS needs the `new`.
                 if let Kind::Name(id) = &func.kind {
                     if self.class_names.borrow().contains(id) {
-                        let bits: Result<Vec<_>, _> =
-                            args.iter().map(|a| self.js(a)).collect();
-                        return Ok(format!("new {}({})", id, bits?.join(", ")));
+                        return Ok(format!("new {}({})", id, rendered.join(", ")));
                     }
                 }
                 // `super().__init__(x)` -> `super(x)`; other calls on `super`
                 // become `super.name(...)`, which is JS semantics exactly.
                 if let Kind::Attr { obj, name } = &func.kind {
                     if matches!(obj.kind, Kind::Super) {
-                        let bits: Result<Vec<_>, _> =
-                            args.iter().map(|a| self.js(a)).collect();
+                        let bits: Result<Vec<_>, _> = Ok(rendered.clone());
                         let all = bits?;
                         return Ok(if name == "__init__" {
                             format!("super({})", all.join(", "))
@@ -468,15 +502,13 @@ impl JsEmitter {
                         self.used_helpers.borrow_mut().insert(f.to_string());
                         let target = self.js(obj)?;
                         let mut all = vec![target];
-                        for a in args {
-                            all.push(self.js(a)?);
-                        }
+                        all.extend(rendered.iter().cloned());
                         return Ok(format!("{}({})", f, all.join(", ")));
                     }
                 }
                 if let Kind::Name(id) = &func.kind {
                     if args.len() == 1 && kwargs.is_empty() {
-                        let arg = self.js(&args[0])?;
+                        let arg = rendered[0].clone();
                         match id.as_str() {
                             // `len` on a dict needs Object.keys().length — a
                             // plain object has no `.length`, so this used to
@@ -562,7 +594,7 @@ impl JsEmitter {
                         }
                     }
                     if id == "print" && !args.is_empty() {
-                        let bits: Result<Vec<_>, _> = args.iter().map(|a| self.js(a)).collect();
+                        let bits: Result<Vec<_>, _> = Ok(rendered.clone());
                         return Ok(format!("console.log({})", bits?.join(", ")));
                     }
                     // `range(...)` — variadic. Without this arm the call emitted
@@ -570,14 +602,14 @@ impl JsEmitter {
                     // defined` even though the checker treats it as a runtime
                     // import; the one-argument arm below could never see 2 or 3.
                     if id == "range" && !args.is_empty() {
-                        let bits: Result<Vec<_>, _> = args.iter().map(|a| self.js(a)).collect();
+                        let bits: Result<Vec<_>, _> = Ok(rendered.clone());
                         self.used_helpers.borrow_mut().insert("range".into());
                         return Ok(format!("range({})", bits?.join(", ")));
                     }
                     // `sum(xs, start)` — Python's two-argument form.
                     if id == "sum" && args.len() == 2 {
-                        let a = self.js(&args[0])?;
-                        let b = self.js(&args[1])?;
+                        let a = rendered[0].clone();
+                        let b = rendered[1].clone();
                         return Ok(format!("{}.reduce((acc, x) => acc + x, {})", a, b));
                     }
                     // `format(value, spec)` — Python's builtin, two arguments.
@@ -592,16 +624,16 @@ impl JsEmitter {
                         .any(|l| l.contains("import {") && l.contains("format") && l.contains("from '") && !l.contains("from 'hydra'"));
                     if id == "format" && args.len() == 2 && !format_imported {
                         self.used_helpers.borrow_mut().insert("py_format".into());
-                        let a = self.js(&args[0])?;
-                        let b = self.js(&args[1])?;
+                        let a = rendered[0].clone();
+                        let b = rendered[1].clone();
                         return Ok(format!("py_format({}, {})", a, b));
                     }
                     // `divmod`, and the attribute trio. Present on both targets
                     // because the runtime helpers are target-agnostic; the only
                     // thing that differs is which JS this file used to be.
                     if args.len() == 2 {
-                        let a = self.js(&args[0])?;
-                        let b = self.js(&args[1])?;
+                        let a = rendered[0].clone();
+                        let b = rendered[1].clone();
                         match id.as_str() {
                             "divmod" => {
                                 self.used_helpers.borrow_mut().insert("divmod".into());
@@ -622,8 +654,7 @@ impl JsEmitter {
                     }
                     if args.len() == 3 && (id == "getattr" || id == "setattr") {
                         self.used_helpers.borrow_mut().insert(id.clone());
-                        let bits: Result<Vec<_>, _> = args.iter().map(|a| self.js(a)).collect();
-                        return Ok(format!("{}({})", id, bits?.join(", ")));
+                        return Ok(format!("{}({})", id, rendered.join(", ")));
                     }
                     // `round(x, n)` — JS has no digit argument, and
                     // `round(2.675, 2)` emitted `round(...)` verbatim, which is
@@ -632,27 +663,25 @@ impl JsEmitter {
                         self.used_helpers.borrow_mut().insert("round_to".into());
                         return Ok(format!(
                             "round_to({}, {})",
-                            self.js(&args[0])?,
-                            self.js(&args[1])?
+                            rendered[0].clone(),
+                            rendered[1].clone()
                         ));
                     }
                     // `pow(a, b)`
                     if id == "pow" && args.len() == 2 {
                         return Ok(format!(
                             "Math.pow({}, {})",
-                            self.js(&args[0])?,
-                            self.js(&args[1])?
+                            rendered[0].clone(),
+                            rendered[1].clone()
                         ));
                     }
                     if id == "enumerate" && !args.is_empty() {
-                        let bits: Result<Vec<_>, _> = args.iter().map(|a| self.js(a)).collect();
                         self.used_helpers.borrow_mut().insert("enumerate".into());
-                        return Ok(format!("enumerate({})", bits?.join(", ")));
+                        return Ok(format!("enumerate({})", rendered.join(", ")));
                     }
                     if id == "zip" && !args.is_empty() {
-                        let bits: Result<Vec<_>, _> = args.iter().map(|a| self.js(a)).collect();
                         self.used_helpers.borrow_mut().insert("zip".into());
-                        return Ok(format!("zip({})", bits?.join(", ")));
+                        return Ok(format!("zip({})", rendered.join(", ")));
                     }
                     // `min(xs, default=0)` / `max(xs, key=...)`: handle the
                     // keyword before falling through to the positional path.
@@ -665,15 +694,15 @@ impl JsEmitter {
                                 Vec::new(),
                             ));
                         }
-                        let src_arg = self.js(&args[0])?;
+                        let src_arg = rendered[0].clone();
                         let helper = if id == "max" { "max_by" } else { "min_by" };
                         self.used_helpers.borrow_mut().insert(helper.into());
                         let mut extra = String::new();
-                        for (k, v) in kwargs {
+                        for (k, v) in &rendered_kwargs {
                             match k.as_str() {
                                 "default" => {
                                     self.used_helpers.borrow_mut().insert("first_or".into());
-                                    let dv = self.js(v)?;
+                                    let dv = v.clone();
                                     extra.push_str(&format!(
                                         ", {}",
                                         if id == "max" {
@@ -683,10 +712,7 @@ impl JsEmitter {
                                         }
                                     ));
                                 }
-                                "key" => {
-                                    let kv = self.js(v)?;
-                                    extra.push_str(&format!(", {}", kv));
-                                }
+                                "key" => extra.push_str(&format!(", {}", v)),
                                 other => {
                                     return Err(CompileError::new(
                                         format!("{}() got an unexpected keyword argument `{}`", id, other),
@@ -699,13 +725,10 @@ impl JsEmitter {
                             }
                         }
                         if extra.is_empty() {
-                            let bits: Result<Vec<_>, _> =
-                                args.iter().map(|a| self.js(a)).collect();
-                            let all = bits?;
                             return Ok(if id == "max" {
-                                format!("Math.max({})", all.join(", "))
+                                format!("Math.max({})", rendered.join(", "))
                             } else {
-                                format!("Math.min({})", all.join(", "))
+                                format!("Math.min({})", rendered.join(", "))
                             });
                         }
                         return Ok(format!("{}({}{})", helper, src_arg, extra));
@@ -716,21 +739,19 @@ impl JsEmitter {
                     // an array. One argument must go through the helper.
                     if (id == "max" || id == "min") && !args.is_empty() && kwargs.is_empty() {
                         if args.len() == 1 {
-                            let arg = self.js(&args[0])?;
+                            let arg = rendered[0].clone();
                             let helper = if id == "max" { "max_of" } else { "min_of" };
                             self.used_helpers.borrow_mut().insert(helper.into());
                             return Ok(format!("{}({})", helper, arg));
                         }
-                        let bits: Result<Vec<_>, _> = args.iter().map(|a| self.js(a)).collect();
-                        let all = bits?;
                         return Ok(if id == "max" {
-                            format!("Math.max({})", all.join(", "))
+                            format!("Math.max({})", rendered.join(", "))
                         } else {
-                            format!("Math.min({})", all.join(", "))
+                            format!("Math.min({})", rendered.join(", "))
                         });
                     }
                     if id == "isinstance" && args.len() == 2 {
-                        let a = self.js(&args[0])?;
+                        let a = rendered[0].clone();
                         let ty = &args[1];
                         // `int` and `float` are different questions in Python and
                         // the same `Number` in JavaScript, so the specific helper
@@ -766,17 +787,15 @@ impl JsEmitter {
                     }
                     // `sorted(xs, key=..., reverse=...)`
                     if id == "sorted" && !args.is_empty() && !kwargs.is_empty() {
-                        let src_arg = self.js(&args[0])?;
-                        let key_fn = kwargs
+                        let src_arg = rendered[0].clone();
+                        let key_fn = rendered_kwargs
                             .iter()
                             .find(|(k, _)| k == "key")
-                            .map(|(_, v)| self.js(v))
-                            .transpose()?;
-                        let reverse: Option<String> = kwargs
+                            .map(|(_, v)| v.clone());
+                        let reverse: Option<String> = rendered_kwargs
                             .iter()
                             .find(|(k, _)| k == "reverse")
-                            .map(|(_, v)| self.js(v))
-                            .transpose()?;
+                            .map(|(_, v)| v.clone());
                         let mut out = format!("{}.slice()", src_arg);
                         if let Some(k) = key_fn {
                             out = format!(
@@ -815,17 +834,14 @@ impl JsEmitter {
                         };
                         if let Some(names) = sig {
                             let mut slots: Vec<Option<String>> = vec![None; names.len()];
-                            let mut positional = args.len();
-                            for a in args {
-                                let js = self.js(a)?;
+                            for (positional, js) in rendered.iter().enumerate() {
                                 if positional < slots.len() {
-                                    slots[positional] = Some(js);
+                                    slots[positional] = Some(js.clone());
                                 }
-                                positional += 1;
                             }
-                            for (k, v) in kwargs {
+                            for (k, v) in &rendered_kwargs {
                                 match names.iter().position(|n| n == k) {
-                                    Some(i) => slots[i] = Some(self.js(v)?),
+                                    Some(i) => slots[i] = Some(v.clone()),
                                     None => {
                                         return Err(CompileError::new(
                                             format!("{}() has no parameter named `{}`", id, k),
@@ -856,12 +872,7 @@ impl JsEmitter {
                     )
                     .with_hint("pass the argument positionally, or use a dict"));
                 }
-                let fn_str = self.js(func)?;
-                let mut all = Vec::new();
-                for a in args {
-                    all.push(self.js(a)?);
-                }
-                Ok(format!("{}({})", fn_str, all.join(", ")))
+                Ok(format!("{}({})", self.js(func)?, rendered.join(", ")))
             }
             Kind::Return(_)
             | Kind::If { .. }

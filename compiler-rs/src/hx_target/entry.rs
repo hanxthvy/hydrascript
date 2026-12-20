@@ -57,8 +57,10 @@ impl JsEmitter {
             }
         }
 
+        // Module scope is one scope, as in Python: `if a: x = 1` then `print(x)`
+        // is legal, and the binding must not stay inside the branch.
         let top_scope = Scope::scan(body);
-        self.scopes.push(top_scope);
+        self.hoist_nested(top_scope);
 
         for s in body {
             match &s.kind {
@@ -79,28 +81,12 @@ impl JsEmitter {
                             }
                         }
                     }
-                    if let Some(f) = from {
-                        let mod_name = if f == "hydra_js" {
-                            "hydra"
-                        } else {
-                            f.as_str()
-                        };
-                        if names.is_empty() {
-                            self.imports.insert(format!("import '{}';", mod_name));
-                        } else if names.len() == 1 && names[0].starts_with("* as ") {
-                            self.imports
-                                .insert(format!("import {} from '{}';", names[0], mod_name));
-                        } else {
-                            self.imports.insert(format!(
-                                "import {{ {} }} from '{}';",
-                                names.join(", "),
-                                mod_name
-                            ));
-                        }
-                    } else {
-                        self.imports
-                            .insert(format!("import {} from 'hydra';", names.join(", ")));
-                    }
+                    self.imports.insert(crate::emitter::import_line(
+                        from.as_deref(),
+                        names,
+                        asset_import,
+                        |_| false,
+                    ));
                 }
                 _ => self.stmt(s)?,
             }
