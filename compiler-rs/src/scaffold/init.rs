@@ -76,9 +76,12 @@ pub fn init(args: &[String]) -> ExitCode {
 
     let name = project_name(&root);
 
-    let mut dirs = vec!["src", "src/components", "src/lib"];
+    let mut dirs = vec!["src", "public"];
     if opts.layout == Layout::Pages {
-        dirs.push("src/pages");
+        dirs.extend(["src/components", "src/lib", "src/pages"]);
+    }
+    if opts.template == Template::Blog {
+        dirs.push("src/pages/blog");
     }
     for dir in dirs {
         if let Err(e) = fs::create_dir_all(root.join(dir)) {
@@ -98,6 +101,10 @@ pub fn init(args: &[String]) -> ExitCode {
             root.join("package.json"),
             render_package_json(&name, &opts),
         ),
+        (root.join("tsconfig.json"), TSCONFIG_TEMPLATE.to_string()),
+        (root.join(".gitignore"), GITIGNORE_TEMPLATE.to_string()),
+        (root.join(".env.example"), ENV_EXAMPLE_TEMPLATE.to_string()),
+        (root.join("public").join(".gitkeep"), String::new()),
         (
             root.join("index.html"),
             render_html(INDEX_HTML_TEMPLATE, &name),
@@ -120,12 +127,48 @@ pub fn init(args: &[String]) -> ExitCode {
         ));
     }
 
-    if opts.layout == Layout::Pages {
+    if opts.template == Template::Blog {
+        files.push((root.join("src").join("App.hyx"), ROUTER_APP_HYX_TEMPLATE.to_string()));
+        files.push((
+            root.join("src").join("pages").join("_layout.hyx"),
+            render(BLOG_LAYOUT_HYX_TEMPLATE, &name),
+        ));
+        files.push((
+            root.join("src").join("pages").join("index.hyx"),
+            render(BLOG_INDEX_HYX_TEMPLATE, &name),
+        ));
+        files.push((
+            root.join("src").join("pages").join("blog").join("[slug].hyx"),
+            BLOG_SLUG_HYX_TEMPLATE.to_string(),
+        ));
+        files.push((
+            root.join("src").join("pages").join("blog").join("[slug].server.hys"),
+            BLOG_SERVER_HYS_TEMPLATE.to_string(),
+        ));
+        files.push((
+            root.join("src").join("pages").join("_404.hyx"),
+            NOTFOUND_HYX_TEMPLATE.to_string(),
+        ));
+    } else if opts.layout == Layout::Single {
+        // Single page: one component, no router, no pages folder. The styles in
+        // this file are written against the chosen pipeline, so a plain-CSS
+        // project does not ship class names nothing defines.
+        let app = if opts.template == Template::Dashboard {
+            DASHBOARD_HYX_TEMPLATE.to_string()
+        } else {
+            render_single_page_app(&name, &opts)
+        };
+        files.push((root.join("src").join("App.hyx"), app));
+    } else if opts.layout == Layout::Pages {
         // The App template ships the full example: components, helpers, pages,
         // and a loader, because that is what shows the framework's shape.
         files.push((
             root.join("src").join("App.hyx"),
             APP_HYX_TEMPLATE.to_string(),
+        ));
+        files.push((
+            root.join("src").join("pages").join("_layout.hyx"),
+            LAYOUT_HYX_TEMPLATE.to_string(),
         ));
         files.push((
             root.join("src").join("components").join("Header.hyx"),
@@ -160,9 +203,6 @@ pub fn init(args: &[String]) -> ExitCode {
             ABOUT_SERVER_HYS_TEMPLATE.to_string(),
         ));
     } else {
-        // Single page: one component, no router, no pages folder. The styles in
-        // this file are written against the chosen pipeline, so a plain-CSS
-        // project does not ship class names nothing defines.
         files.push((
             root.join("src").join("App.hyx"),
             render_single_page_app(&name, &opts),
@@ -232,16 +272,94 @@ pub fn init(args: &[String]) -> ExitCode {
         written.push(path);
     }
 
-    println!("Scaffolded HydraScript project {:?}", name);
-    for path in &written {
-        println!("  created {}", path.display());
-    }
-    println!(
-        "Next: cd {} && npm install && npx hydra dev",
-        root.display()
-    );
+    let pm = detect_package_manager(&root);
+    println!("Created {}", name);
+    print_tree(&root, &written);
+    println!();
+    println!("Next:");
+    println!("  cd {}", root.display());
+    println!("  {} install", pm);
+    println!("  {} run dev        # http://localhost:5173", pm);
+    println!("  hydra doctor       # toolchain check");
+    println!("  hydra build        # production build");
 
     ExitCode::SUCCESS
+}
+
+/// Package manager for the next-steps block: a lockfile next to the target wins,
+/// else the parent, else npm. Same order as `tools::detect_manager` (bun first).
+fn detect_package_manager(root: &Path) -> &'static str {
+    let abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let dirs: Vec<&Path> = std::iter::once(abs.as_path())
+        .chain(abs.parent())
+        .collect();
+    for dir in dirs {
+        if dir.join("bun.lockb").is_file() || dir.join("bun.lock").is_file() {
+            return "bun";
+        }
+        if dir.join("pnpm-lock.yaml").is_file() {
+            return "pnpm";
+        }
+        if dir.join("yarn.lock").is_file() {
+            return "yarn";
+        }
+    }
+    "npm"
+}
+
+/// Print the created files as a tree, relative to the target. Directories are
+/// derived from the file paths so the tree cannot disagree with what was
+/// written.
+fn print_tree(root: &Path, written: &[PathBuf]) {
+    #[derive(Default)]
+    struct Node {
+        dirs: std::collections::BTreeMap<String, Node>,
+        files: Vec<String>,
+    }
+    let mut tree = Node::default();
+    for path in written {
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
+            .collect();
+        let Some((name, parents)) = parts.split_last() else {
+            continue;
+        };
+        let mut node = &mut tree;
+        for part in parents {
+            node = node.dirs.entry(part.clone()).or_default();
+        }
+        let files = &mut node.files;
+        match files.binary_search(name) {
+            Ok(_) => {}
+            Err(at) => files.insert(at, name.clone()),
+        }
+    }
+
+    fn print(node: &Node, prefix: &str) {
+        // Directories first, sorted, then files sorted: the order a person
+        // scans in, and deterministic.
+        let entries: Vec<(Option<&str>, &Node)> = node
+            .dirs
+            .iter()
+            .map(|(name, child)| (Some(name.as_str()), child))
+            .collect();
+        let total = entries.len() + node.files.len();
+        let mut i = 0;
+        for (name, child) in entries {
+            i += 1;
+            let last = i == total;
+            println!("{}{}{}/", prefix, if last { "└─ " } else { "├─ " }, name.unwrap());
+            print(child, &format!("{}{}", prefix, if last { "   " } else { "│  " }));
+        }
+        for file in &node.files {
+            i += 1;
+            let last = i == total;
+            println!("{}{}{}", prefix, if last { "└─ " } else { "├─ " }, file);
+        }
+    }
+    print(&tree, "");
 }
 
 // ---------------------------------------------------------------------------

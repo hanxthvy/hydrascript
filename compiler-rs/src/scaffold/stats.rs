@@ -473,6 +473,10 @@ export component Badge(label: str):
         for rel in [
             "hydraconfig.json",
             "package.json",
+            "tsconfig.json",
+            ".gitignore",
+            ".env.example",
+            "public/.gitkeep",
             "tailwind.config.js",
             "index.html",
             "README.md",
@@ -483,6 +487,7 @@ export component Badge(label: str):
             "src/components/Card.hyx",
             "src/components/Button.hyx",
             "src/lib/stats.hys",
+            "src/pages/_layout.hyx",
             "src/pages/index.hyx",
             "src/pages/about.hyx",
             "src/pages/_404.hyx",
@@ -565,6 +570,7 @@ export component Badge(label: str):
             ("src/index.css", "/* [xihanzu-NR] */"),
             ("src/lib/stats.hys", "# [xihanzu-NR]"),
             ("src/components/Button.hyx", "# [xihanzu-NR]"),
+            ("src/pages/_layout.hyx", "# [xihanzu-NR]"),
             ("src/pages/index.hyx", "# [xihanzu-NR]"),
             ("src/pages/_404.hyx", "# [xihanzu-NR]"),
             ("tailwind.config.js", "// [xihanzu-NR]"),
@@ -584,31 +590,43 @@ export component Badge(label: str):
     /// so every generated source has to compile.
     #[test]
     pub(super) fn every_scaffolded_source_compiles() {
-        let tree = TempTree::new("init-compiles");
-        let target = tree.root.join("compiles");
-        let target_str = target.to_string_lossy().to_string();
-        assert_eq!(init(&[target_str]), ExitCode::SUCCESS);
-
-        let mut checked = 0usize;
-        for path in collect_files(&target) {
-            let is_source = matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("hyx") | Some("hys")
+        // One count per template, asserted so a template that stops writing a
+        // file is a test failure and not a silently smaller scaffold.
+        for (template, expected) in [
+            ("app", 11),
+            ("blank", 2),
+            ("blog", 7),
+            ("dashboard", 2),
+        ] {
+            let tree = TempTree::new("init-compiles");
+            let target = tree.root.join(format!("compiles-{template}"));
+            let target_str = target.to_string_lossy().to_string();
+            assert_eq!(
+                init(&[target_str, format!("--template={template}")]),
+                ExitCode::SUCCESS
             );
-            if !is_source {
-                continue;
+
+            let mut checked = 0usize;
+            for path in collect_files(&target) {
+                let is_source = matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("hyx") | Some("hys")
+                );
+                if !is_source {
+                    continue;
+                }
+                let src = fs::read_to_string(&path).unwrap();
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                if let Err(e) = crate::compile(&src, &name) {
+                    panic!("{template}: {} does not compile:\n{}", path.display(), e.pretty());
+                }
+                checked += 1;
             }
-            let src = fs::read_to_string(&path).unwrap();
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            if let Err(e) = crate::compile(&src, &name) {
-                panic!("{} does not compile:\n{}", path.display(), e.pretty());
-            }
-            checked += 1;
+            assert_eq!(
+                checked, expected,
+                "{template}: expected {expected} .hyx/.hys sources"
+            );
         }
-        // The count is asserted so a template that stops being written is a test
-        // failure and not a silently smaller scaffold: 8 .hyx/.hsx plus 3 .hys
-        // (main's stats, and the about page's server half).
-        assert_eq!(checked, 10, "expected 8 .hyx/.hsx + 3 .hys sources");
     }
 
     #[test]

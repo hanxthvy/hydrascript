@@ -75,41 +75,25 @@ mount(App, root_element)
 "#;
 
 pub(super) const APP_HYX_TEMPLATE: &str = r#"# [xihanzu-NR]
-from hydra import state, Link, Router
-from "./components/Header.hyx" import Header
+from hydra import state, Router
 from "./components/Card.hyx" import Card
 from "./components/Button.hyx" import Button
-from "./lib/stats.hys" import greeting
 
 component App():
     clicks, set_clicks = state(0)
     samples, set_samples = state([2, 4, 6])
 
-    div(className="min-h-screen bg-slate-50 text-slate-900"):
-        # The nav is plain <a> links: the router owns the URL, so a link is a
-        # link. `Link` intercepts the click for a client-side transition and
-        # still renders an href that works without JavaScript.
-        header(className="border-b border-slate-200 bg-white"):
-            div(className="mx-auto flex max-w-3xl items-center justify-between gap-4 p-4"):
-                span(className="text-lg font-black tracking-tight text-indigo-600"): "HydraScript"
-                nav(className="flex items-center gap-1"):
-                    Link(to="/", className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900"):
-                        "Home"
-                    Link(to="/about", className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900"):
-                        "About"
+    # The header, the page column and the footer are in src/pages/_layout.hyx:
+    # `Router()` renders the page for the current URL INSIDE that layout, so
+    # this file owns state and cross-page chrome, and the layout owns the shell.
+    div(className="mx-auto max-w-3xl space-y-6 px-6 pb-6"):
+        Router()
 
-        main(className="mx-auto max-w-3xl space-y-6 p-6"):
-            # `Router()` renders src/pages for the current URL, so the folder is
-            # the route table and this file does not grow an if/elif per page.
-            Router()
-
-            Card(title="State + interop", subtitle="App owns the state; stats.hys does the maths"):
-                div(className="flex items-center gap-3"):
-                    Button(label="Add a sample", on_press=lambda: set_samples(samples + [clicks + 2]))
-                    Button(label="Reset", variant="ghost", on_press=lambda: set_samples([2, 4, 6]))
-                    span(className="text-sm text-slate-500"): f"clicks: {clicks}"
-
-        footer(className="p-6 text-center text-xs text-slate-400"): greeting("HydraScript")
+        Card(title="State + interop", subtitle="App owns the state; stats.hys does the maths"):
+            div(className="flex items-center gap-3"):
+                Button(label="Add a sample", on_press=lambda: set_samples(samples + [clicks + 2]))
+                Button(label="Reset", variant="ghost", on_press=lambda: set_samples([2, 4, 6]))
+                span(className="text-sm text-slate-500"): f"clicks: {clicks}"
 "#;
 
 /// The home page. It is a PAGE, not a component: `Router()` renders it and
@@ -440,6 +424,10 @@ pub(crate) enum Template {
     App,
     /// One entry, one root component. No router, no pages folder.
     Blank,
+    /// Post list + `/blog/[slug]`, a loader and `static_params()`.
+    Blog,
+    /// Table, filters and a modal form, all client state.
+    Dashboard,
 }
 
 impl Template {
@@ -447,6 +435,8 @@ impl Template {
         match self {
             Template::App => "app",
             Template::Blank => "blank",
+            Template::Blog => "blog",
+            Template::Dashboard => "dashboard",
         }
     }
 
@@ -454,6 +444,8 @@ impl Template {
         match self {
             Template::App => "App — routing by file, several pages (recommended)",
             Template::Blank => "Blank — one page, one component, no router",
+            Template::Blog => "Blog — post list, /blog/[slug], loader + static_params",
+            Template::Dashboard => "Dashboard — table, filters, modal form (client only)",
         }
     }
 
@@ -461,7 +453,40 @@ impl Template {
         match value {
             "app" => Some(Template::App),
             "blank" => Some(Template::Blank),
+            "blog" => Some(Template::Blog),
+            "dashboard" => Some(Template::Dashboard),
             _ => None,
+        }
+    }
+
+    /// The layout a template implies. Blog is a router site; blank and
+    /// dashboard are one page.
+    pub(super) fn layout(self) -> Layout {
+        match self {
+            Template::App | Template::Blog => Layout::Pages,
+            Template::Blank | Template::Dashboard => Layout::Single,
+        }
+    }
+
+    /// The sources this template writes, for the prompt summary and the README.
+    pub(super) fn files(self) -> &'static [&'static str] {
+        match self {
+            Template::App => &[
+                "src/App.hyx",
+                "src/pages/_layout.hyx",
+                "src/pages/index.hyx, about.hyx, _404.hyx",
+                "src/components/ Header, Card, Button",
+                "src/lib/stats.hys",
+            ],
+            Template::Blank => &["src/App.hyx"],
+            Template::Blog => &[
+                "src/App.hyx (Router only)",
+                "src/pages/_layout.hyx",
+                "src/pages/index.hyx",
+                "src/pages/blog/[slug].hyx",
+                "src/pages/blog/[slug].server.hys",
+            ],
+            Template::Dashboard => &["src/App.hyx (table, filters, modal form)"],
         }
     }
 }
@@ -570,12 +595,11 @@ impl InitOptions {
         match key {
             "template" => {
                 self.template =
-                    Template::parse(value).ok_or_else(|| "app, blank".to_string())?;
+                    Template::parse(value).ok_or_else(|| "app, blank, blog, dashboard".to_string())?;
                 // A blank template has no pages folder by construction; don't
                 // let a flag pair produce a project that contradicts itself.
-                if self.template == Template::Blank {
-                    self.layout = Layout::Single;
-                }
+                // `--layout=` may still override this afterwards.
+                self.layout = self.template.layout();
             }
             "styling" | "css" => {
                 self.styling = Styling::parse(value)
@@ -673,16 +697,18 @@ pub(super) fn collect_options(
     println!("  hydra init — a few questions, Enter accepts the default.");
     println!("  (pass --yes to skip these and take the defaults)");
 
-    let template_choices = [
-        (Template::App.slug(), Template::App.label()),
-        (Template::Blank.slug(), Template::Blank.label()),
+    let all = [
+        Template::App,
+        Template::Blank,
+        Template::Blog,
+        Template::Dashboard,
     ];
-    let t_default = if opts.template == Template::App { 0 } else { 1 };
+    let template_choices: Vec<(&str, &str)> =
+        all.iter().map(|t| (t.slug(), t.label())).collect();
+    let t_default = all.iter().position(|t| *t == opts.template).unwrap_or(0);
     let t = ask("Template", &template_choices, t_default)?;
-    opts.template = if t == 0 { Template::App } else { Template::Blank };
-    if opts.template == Template::Blank {
-        opts.layout = Layout::Single;
-    }
+    opts.template = all[t];
+    opts.layout = opts.template.layout();
 
     let style_choices = [
         (Styling::Tailwind.slug(), Styling::Tailwind.label()),
@@ -701,8 +727,8 @@ pub(super) fn collect_options(
         _ => Styling::Plain,
     };
 
-    // A blank template has no pages folder, so asking would be noise.
-    if opts.template == Template::App {
+    // A blank/dashboard template has no pages folder, so asking would be noise.
+    if opts.template.layout() == Layout::Pages {
         let layout_choices = [
             (Layout::Pages.slug(), Layout::Pages.label()),
             (Layout::Single.slug(), Layout::Single.label()),
@@ -717,6 +743,9 @@ pub(super) fn collect_options(
 
     println!();
     println!("  template : {}", opts.template.slug());
+    for line in opts.template.files() {
+        println!("             {}", line);
+    }
     println!("  styling  : {}", opts.styling.slug());
     println!("  layout   : {}", opts.layout.slug());
     println!("  ssg      : {}", opts.ssg);
@@ -933,6 +962,10 @@ pub(super) fn render_readme(name: &str, opts: &InitOptions) -> String {
         Layout::Pages => "one file per URL under `src/pages`",
         Layout::Single => "one page, mounted from `src/main.hyx`",
     };
+    // The files a template actually wrote. Naming them is the difference
+    // between a README that describes the framework and one that describes
+    // this project.
+    let files = opts.template.files().join("\n");
 
     format!(
         r#"# {name}
@@ -940,7 +973,11 @@ pub(super) fn render_readme(name: &str, opts: &InitOptions) -> String {
 A HydraScript app. `.hyx` files compile to React; `.hys` files compile to plain
 JavaScript.
 
-## Layout
+## Files
+
+```
+{files}
+```
 
 {layout}
 
@@ -998,3 +1035,332 @@ pub(super) fn project_name(root: &Path) -> String {
         .map(|n| n.to_string())
         .unwrap_or_else(|| "hydra-app".to_string())
 }
+
+/// `src/pages/_layout.hyx` — the file every route in the folder renders inside.
+///
+/// Generated because the mechanism is worth seeing: `slot` is the page, and a
+/// layout is an ordinary component. The header is the same `Header.hyx` the
+/// scaffold has always shipped, so the layout is the one place it is used.
+pub(super) const LAYOUT_HYX_TEMPLATE: &str = r#"# [xihanzu-NR]
+# Wraps every route in src/pages, and below: `slot` is the page itself.
+# A layout in a subfolder wraps only that subfolder; the nearest one wins.
+from hydra import use_path, navigate
+from "../components/Header.hyx" import Header
+from "../lib/stats.hys" import greeting
+
+LINKS = [
+    {"path": "/", "label": "Home"},
+    {"path": "/about", "label": "About"},
+]
+
+component Layout():
+    div(className="min-h-screen bg-slate-50 text-slate-900"):
+        Header(title="HydraScript", links=LINKS, current=use_path(), on_nav=navigate)
+        main(className="mx-auto max-w-3xl space-y-6 p-6"):
+            slot
+        footer(className="p-6 text-center text-xs text-slate-400"): greeting("HydraScript")
+"#;
+
+/// The blog's home page: a static list of posts, each linking to its slug.
+///
+/// Static data on purpose — a scaffold that fetches at build time makes the
+/// first `hydra build` need the network.
+pub(super) const BLOG_INDEX_HYX_TEMPLATE: &str = r#"# [xihanzu-NR]
+from hydra import Link
+
+meta = {"title": "Blog — __NAME__", "description": "Posts, newest first."}
+
+POSTS = [
+    {"slug": "hello-world", "title": "Hello, world", "date": "2026-01-08", "summary": "The first post."},
+    {"slug": "routing-by-folder", "title": "Routing by folder", "date": "2026-01-15", "summary": "src/pages is the route table: one file per URL."},
+    {"slug": "loaders-and-ssg", "title": "Loaders and SSG", "date": "2026-01-22", "summary": "static_params() names the instances the build pre-renders."},
+]
+
+component Home():
+    div(className="space-y-8"):
+        header(className="space-y-2"):
+            h1(className="text-3xl font-bold tracking-tight text-slate-900"): "Blog"
+            p(className="text-slate-500"):
+                "src/pages/index.hyx is this page. Each title links to /blog/[slug]."
+        ul(className="divide-y divide-slate-200 rounded-2xl bg-white ring-1 ring-slate-100"):
+            for post in POSTS:
+                li(key=post["slug"], className="p-5"):
+                    Link(
+                        to=f"/blog/{post['slug']}",
+                        className="text-lg font-semibold text-indigo-600 hover:text-indigo-700",
+                    ): post["title"]
+                    p(className="mt-1 text-xs uppercase tracking-wide text-slate-400"): post["date"]
+                    p(className="mt-2 text-sm text-slate-600"): post["summary"]
+"#;
+
+/// `/blog/[slug]` — the props ARE the loader's return value.
+pub(super) const BLOG_SLUG_HYX_TEMPLATE: &str = r#"# [xihanzu-NR]
+from hydra import Link
+
+component Post(title: str = "Post", date: str = "", body: str = ""):
+    article(className="space-y-4"):
+        Link(to="/", className="text-sm font-medium text-indigo-600 hover:text-indigo-700"): "← All posts"
+        h1(className="text-3xl font-bold tracking-tight text-slate-900"): title
+        p(className="text-xs uppercase tracking-wide text-slate-400"): date
+        p(className="text-slate-700"): body
+"#;
+
+/// The blog's server half: `static_params()` and `loader(event)`.
+pub(super) const BLOG_SERVER_HYS_TEMPLATE: &str = r#"# [xihanzu-NR]
+# src/pages/blog/[slug].server.hys — the server half of [slug].hyx.
+#
+# `static_params()` names the instances the build pre-renders. Without it the
+# route stays dynamic and the build says so instead of writing a shell.
+
+POSTS = {
+    "hello-world": {"title": "Hello, world", "date": "2026-01-08", "body": "The first post."},
+    "routing-by-folder": {"title": "Routing by folder", "date": "2026-01-15", "body": "One file per URL."},
+    "loaders-and-ssg": {"title": "Loaders and SSG", "date": "2026-01-22", "body": "Loaders run at build time."},
+}
+
+export def static_params():
+    return [{"slug": slug} for slug in POSTS]
+
+export def loader(event):
+    slug = event.params["slug"]
+    post = POSTS.get(slug, {"title": "Not found", "date": "", "body": "No post named " + slug + "."})
+    return {"slug": slug, "title": post["title"], "date": post["date"], "body": post["body"]}
+"#;
+
+/// A router-only shell: the chrome lives in `src/pages/_layout.hyx`.
+pub(super) const ROUTER_APP_HYX_TEMPLATE: &str = r#"# [xihanzu-NR]
+from hydra import Router
+
+# The shell around every route. The header is in src/pages/_layout.hyx, which
+# wraps the page: edit that file, not this one, to change the nav.
+component App():
+    Router()
+"#;
+
+/// The blog's own layout: a masthead over a narrower column.
+pub(super) const BLOG_LAYOUT_HYX_TEMPLATE: &str = r#"# [xihanzu-NR]
+from hydra import Link
+
+component Layout():
+    div(className="min-h-screen bg-slate-50 text-slate-900"):
+        header(className="border-b border-slate-200 bg-white"):
+            div(className="mx-auto flex max-w-2xl items-center justify-between p-4"):
+                Link(to="/", className="text-lg font-black tracking-tight text-indigo-600"): "Blog"
+                span(className="text-xs uppercase tracking-wide text-slate-400"): "__NAME__"
+        main(className="mx-auto max-w-2xl space-y-6 p-6"):
+            slot
+        footer(className="p-6 text-center text-xs text-slate-400"):
+            "Built with HydraScript"
+"#;
+
+/// `--template=dashboard`: a table, a filter row and a modal form. Client-only
+/// state, no loader, no API — the shape of an internal tool.
+///
+/// Two compiler rules show up here: a component call cannot be the ONLY
+/// statement in a body (each is wrapped in an element), and an `if / else`
+/// cannot be the only statement in a `for` body (the status cell is a component
+/// that returns early instead).
+pub(super) const DASHBOARD_HYX_TEMPLATE: &str = r##"# [xihanzu-NR]
+# A dashboard skeleton: a table, filters, and a modal form.
+#
+# Client-only state — no API, no loader. Rows live in `state()`; the table is
+# derived from them with `computed`, so nothing has to be kept in sync by hand.
+#
+# Two compiler rules show up in this file and are worth reading before you edit:
+#   * A component call cannot be the ONLY statement in a component body, so
+#     every one below has an element around it.
+#   * An `if / else` cannot be the only statement inside a `for` body; the
+#     status cell is a small component that returns early instead.
+
+from "hydra" import state, computed, cx
+
+ROWS = [
+    {"id": 1, "name": "Acme Corp", "plan": "Enterprise", "mrr": 4200, "active": True},
+    {"id": 2, "name": "Globex", "plan": "Pro", "mrr": 1450, "active": True},
+    {"id": 3, "name": "Initech", "plan": "Pro", "mrr": 980, "active": False},
+    {"id": 4, "name": "Umbrella Labs", "plan": "Enterprise", "mrr": 7600, "active": True},
+    {"id": 5, "name": "Soylent", "plan": "Starter", "mrr": 190, "active": True},
+]
+
+PLANS = ["All", "Enterprise", "Pro", "Starter"]
+
+def matches(row: dict, needle: str, plan: str):
+    if plan != "All" and row["plan"] != plan:
+        return False
+    if needle == "":
+        return True
+    return row["name"].lower().indexOf(needle) != -1
+
+component Status(active=False):
+    if active:
+        span(className="text-xs font-medium text-emerald-600"): "Active"
+    else:
+        span(className="text-xs font-medium text-amber-600"): "Paused"
+
+# The modal form. `on_submit` receives a dict; `on_close` hides it.
+component RowForm(on_submit=None, on_close=None):
+    name, set_name = state("")
+    plan, set_plan = state("Pro")
+    mrr, set_mrr = state("")
+    error, set_error = state("")
+
+    def submit():
+        if name.strip() == "":
+            set_error("Company name is required.")
+            return
+        if mrr == "":
+            set_error("MRR is required.")
+            return
+        set_error("")
+        on_submit({"name": name.strip(), "plan": plan, "mrr": int(mrr)})
+
+    div(className="fixed inset-0 z-50 flex items-center justify-center p-4"):
+        div(className="absolute inset-0 bg-slate-900/40", on_click=on_close)
+        div(className="relative z-10 w-full max-w-md space-y-4 rounded-2xl bg-white p-6 shadow-xl"):
+            h2(className="text-lg font-semibold text-slate-900"): "New customer"
+
+            label(className="block space-y-1"):
+                span(className="text-xs uppercase tracking-wide text-slate-500"): "Company"
+                input(
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm",
+                    placeholder="Acme Corp",
+                    value=name,
+                    on_change=lambda e: set_name(e.target.value),
+                )
+            label(className="block space-y-1"):
+                span(className="text-xs uppercase tracking-wide text-slate-500"): "Plan"
+                select(
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm",
+                    value=plan,
+                    on_change=lambda e: set_plan(e.target.value),
+                ):
+                    for option in ["Starter", "Pro", "Enterprise"]:
+                        option(key=option, value=option): option
+            label(className="block space-y-1"):
+                span(className="text-xs uppercase tracking-wide text-slate-500"): "MRR (USD)"
+                input(
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm",
+                    placeholder="1500",
+                    value=mrr,
+                    on_change=lambda e: set_mrr(e.target.value),
+                )
+            if error != "":
+                p(className="text-xs text-rose-600"): error
+
+            div(className="flex justify-end gap-2 pt-2"):
+                button(className="rounded-lg px-3 py-2 text-sm text-slate-500 hover:bg-slate-100", on_click=on_close): "Cancel"
+                button(className="rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700", on_click=submit): "Create"
+
+component App():
+    rows, set_rows = state(ROWS)
+    query, set_query = state("")
+    plan, set_plan = state("All")
+    show_form, set_show_form = state(False)
+
+    needle = computed(lambda: query.strip().lower(), [query])
+    filtered = computed(lambda: [r for r in rows if matches(r, needle, plan)], [rows, needle, plan])
+    total = computed(lambda: sum([r["mrr"] for r in filtered]), [filtered])
+
+    def add_row(payload):
+        rid = max([r["id"] for r in rows] + [0]) + 1
+        set_rows(lambda old: old + [{"id": rid, "name": payload["name"], "plan": payload["plan"], "mrr": payload["mrr"], "active": True}])
+        set_show_form(False)
+
+    def toggle_row(rid):
+        set_rows(lambda old: [
+            {**r, "active": not r["active"]} if r["id"] == rid else r
+            for r in old
+        ])
+
+    div(className="min-h-screen bg-slate-50 text-slate-900"):
+        div(className="mx-auto max-w-5xl space-y-6 p-6"):
+            header(className="flex flex-wrap items-center justify-between gap-3"):
+                div():
+                    h1(className="text-2xl font-bold tracking-tight"): "Customers"
+                    p(className="text-sm text-slate-500"): f"${total} MRR across {len(filtered)} row(s)"
+                div(className="flex items-center gap-2"):
+                    input(
+                        className="w-48 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm",
+                        placeholder="Search customers",
+                        value=query,
+                        on_change=lambda e: set_query(e.target.value),
+                    )
+                    button(
+                        className="rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700",
+                        on_click=lambda: set_show_form(True),
+                    ): "New customer"
+
+            div(className="flex flex-wrap items-center gap-2"):
+                for option in PLANS:
+                    button(
+                        key=option,
+                        className=cx(
+                            "rounded-full px-3 py-1.5 text-xs font-medium",
+                            {
+                                "bg-indigo-600 text-white": plan == option,
+                                "bg-white text-slate-500 ring-1 ring-slate-200": plan != option,
+                            },
+                        ),
+                        on_click=lambda option=option: set_plan(option),
+                    ): option
+
+            div(className="overflow-hidden rounded-2xl bg-white ring-1 ring-slate-100"):
+                table(className="w-full text-left text-sm"):
+                    thead(className="bg-slate-50 text-xs uppercase tracking-wide text-slate-400"):
+                        tr():
+                            th(className="px-4 py-3"): "Company"
+                            th(className="px-4 py-3"): "Plan"
+                            th(className="px-4 py-3 text-right"): "MRR"
+                            th(className="px-4 py-3"): "Status"
+                    tbody(className="divide-y divide-slate-100"):
+                        if len(filtered) == 0:
+                            tr():
+                                td(className="px-4 py-10 text-center text-slate-400", col_span=4): "No customers match that filter."
+                        else:
+                            for row in filtered:
+                                tr(key=row["id"], className="hover:bg-slate-50"):
+                                    td(className="px-4 py-3 font-medium"): row["name"]
+                                    td(className="px-4 py-3 text-slate-500"): row["plan"]
+                                    td(className="px-4 py-3 text-right tabular-nums"): f"${row['mrr']}"
+                                    td(className="px-4 py-3"):
+                                        button(on_click=lambda row=row: toggle_row(row["id"]), className="underline decoration-slate-300"):
+                                            Status(active=row["active"])
+
+    if show_form:
+        RowForm(on_submit=add_row, on_close=lambda: set_show_form(False))
+"##;
+
+/// `tsconfig.json`. The runner reads `compilerOptions.paths` out of it
+/// (`tsconfigAliases` in packages/cli/runner.mjs), so the `@/*` alias works in
+/// an import and in esbuild from the same file.
+pub(super) const TSCONFIG_TEMPLATE: &str = r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "allowArbitraryExtensions": true,
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"]
+    },
+    "types": ["react", "react-dom"]
+  },
+  "include": ["src"]
+}
+"#;
+
+pub(super) const GITIGNORE_TEMPLATE: &str = "node_modules/
+dist/
+.hydra/
+*.hyx.d.ts
+.env
+.env.*
+!.env.example
+";
+
+pub(super) const ENV_EXAMPLE_TEMPLATE: &str = r#"# PUBLIC_* is inlined into the client bundle; everything else is server-only.
+PUBLIC_APP_NAME=my-app
+# SESSION_SECRET=
+"#;

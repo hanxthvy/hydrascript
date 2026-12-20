@@ -23,7 +23,11 @@ ARGS:
   dir        target directory (default: current directory)
 
 OPTIONS:
-  --template=app|blank    app: routing + example pages. blank: one page.
+  --template=app|blank|blog|dashboard
+                          app: routing + example pages (default)
+                          blank: one page, no router
+                          blog: post list, /blog/[slug], loader + static_params
+                          dashboard: table, filters, modal form (client only)
   --styling=tailwind|postcss|plain
                           how src/index.css is processed (also: --css=)
   --layout=pages|single   file-based router, or one page (app only)
@@ -36,18 +40,30 @@ OPTIONS:
   With no flags and a terminal attached, init asks what to generate.
   Piped or in CI it takes the defaults, so scripts keep working unchanged.
 
-CREATES:
+CREATES (every template):
   hydraconfig.json        project config (name, outputDir, port 5173, ssg)
   package.json            react + react-dom, toolchain as devDependencies
+  tsconfig.json           ES2022, strict, and the @/ -> ./src/ import alias
+  .gitignore              node_modules/, dist/, .hydra/, *.hyx.d.ts, .env
+  .env.example            PUBLIC_* is inlined in the client; the rest is server-only
+  public/                 static files copied as-is
   tailwind.config.js      mirrors the tailwind key in hydraconfig.json
   index.html              SPA mount point (#root)
-  README.md               layout and commands
+  README.md               files, routes and commands
   src/main.hyx            entry; mounts the app
-  src/App.hyx             state, page switch, component wiring
   src/index.css           the three Tailwind directives
-  src/components/         Header.hyx, Card.hyx, Button.hyx
-  src/lib/stats.hys       pure helpers, imported by App.hyx
-  src/pages/              index.hyx, about.hyx, _404.hyx
+
+then, per template:
+  app        src/App.hyx, src/pages/_layout.hyx (nav + footer),
+             src/components/ Header, Card, Button, src/lib/stats.hys,
+             src/pages/ index.hyx, about.hyx (+ about.server.hys), _404.hyx
+  blank      src/App.hyx only
+  blog       src/App.hyx (Router only), src/pages/_layout.hyx, index.hyx,
+             _404.hyx, blog/[slug].hyx, blog/[slug].server.hys
+  dashboard  src/App.hyx: table, filters, modal form
+
+  --template=blog implies --layout=pages; blank and dashboard imply
+  --layout=single.
 ";
 
 const DOCTOR_USAGE: &str = "\
