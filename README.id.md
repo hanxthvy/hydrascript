@@ -16,9 +16,9 @@ HydraScript mengompilasi berkas `.hyx` berbasis indentasi menjadi React TSX, dan
 berkas `.hys` menjadi JavaScript biasa. Compiler-nya biner Rust; runner Node
 kecil membungkus esbuild, PostCSS dan Tailwind untuk menghasilkan situs.
 
-**Status: 0.16.0, pra-1.0.** Compiler, file-based router, prerender, server
-rendering, language server, Fast Refresh, dan test runner sudah jadi dan ditutup 428 tes Rust
-(291 unit + 137 integrasi) serta 271 tes Node di 35 suite. Sintaks bahasanya
+**Status: 0.16.1, pra-1.0.** Compiler, file-based router, prerender, server
+rendering, language server, Fast Refresh, dan test runner sudah jadi dan ditutup 435 tes Rust
+(298 unit + 137 integrasi) serta 310 tes Node di 38 suite. Sintaks bahasanya
 dibekukan (lihat di bawah); yang dirilis sampai 1.0 adalah perkakas dan pematangan, bukan
 konstruksi baru.
 
@@ -388,7 +388,7 @@ yang membutuhkannya.
 
 | Perintah | Melakukan |
 |---|---|
-| `hydra dev` | Build, sajikan, build ulang saat berubah, live-reload browser |
+| `hydra dev` | Build, sajikan, build ulang saat berubah, Fast Refresh di browser |
 | `hydra build` | Bundle produksi ke `dist/`, prerender route statis, jalankan runtime gate |
 | `hydra preview` | Sajikan `dist/` yang sudah jadi, persis seperti host sungguhan |
 
@@ -481,9 +481,14 @@ hydra run <file.hys> [args]  jalankan skrip
 hydra repl                   REPL interaktif
 hydra watch [dir]            pantau dan kompilasi ulang saat berubah
 hydra fmt [--check] [files]  format sumber (idempoten)
+hydra migrate <from> <to>    jalankan codemod terdaftar (--list, --dry-run)
+hydra explain [route]        kenapa route SSG/SSR, kebijakan cache dan chunk-nya
 hydra stats [dir]            hitung berkas/baris/definisi
 hydra doctor                 laporkan kesehatan toolchain dan proyek
 hydra routes [--json]        cetak tabel route berbasis berkas
+hydra test [path]            jalankan *.test.hys (komponen, route, snapshot)
+hydra test --routes [route]  jalankan kontrak loader tiap route in-process
+hydra lsp                    language server di stdio
 hydra init [dir]             scaffold proyek (menanyakan apa yang dibuat)
 hydra add <pkg> [--dev]      pasang dependensi
 hydra remove <pkg>           hapus dependensi
@@ -491,7 +496,70 @@ hydra list                   terdeklarasi vs terpasang
 hydra clean [--all]          hapus keluaran build
 hydra analyze [dir]          laporan ukuran bundel
 hydra dev | build | preview  perintah meta-framework
+hydra serve | start          sajikan proyek hasil build (perintah deploy)
 ```
+
+`hydra build` menerima `--target node|static`; lihat "`hydra build --target`"
+di [panduan](docs/GUIDE.id.md).
+
+### `hydra init`: apa yang dibuat
+
+Dijalankan di terminal, dia bertanya; di pipe atau CI dia mengambil default, jadi
+skrip yang sudah ada tetap jalan.
+
+```
+$ hydra init my-app
+
+  Template
+  ❯ 1. App — routing by file, several pages (recommended)
+    2. Blank — one page, one component, no router
+    3. Blog — post list, /blog/[slug], loader + static_params
+    4. Dashboard — table, filters, modal form (client only)
+
+  Styling
+  ❯ 1. Tailwind — utility classes, configured in hydraconfig.json
+    2. PostCSS — your own plugin list, no Tailwind
+    3. Plain CSS — no transform step at all
+
+  Layout        (ditanya hanya untuk template yang punya halaman)
+  ❯ 1. Pages — one file per URL under src/pages (recommended)
+    2. Single — one page, no file-based router
+
+  Pre-render pages at build time (SSG)? [Y/n]:
+  Generate TypeScript declarations (.d.ts)? [Y/n]:
+```
+
+Enter menerima default, jadi seluruhnya empat tombol. Setiap jawaban juga bisa
+diberikan sebagai flag, yang dibutuhkan CI:
+
+```bash
+hydra init my-app --template=blank --styling=plain --ssg=false --types=false
+hydra init my-app --yes                      # default, tanpa prompt
+hydra init my-app --dry-run                  # cetak berkasnya, jangan tulis apa pun
+```
+
+| Flag | Nilai | Default |
+| --- | --- | --- |
+| `--template=` | `app`, `blank`, `blog`, `dashboard` | `app` |
+| `--styling=` (alias `--css=`) | `tailwind`, `postcss`, `plain` | `tailwind` |
+| `--layout=` | `pages`, `single` | `pages` |
+| `--ssg=` | `true`, `false` | `true` |
+| `--types=` | `true`, `false` | `true` |
+| `--yes`, `-y` | — | prompt hanya kalau ada terminal |
+| `--dry-run` | — | cetak berkas yang akan ditulis, tidak menulis apa pun |
+| `--force` | — | timpa `hydraconfig.json` yang sudah ada |
+
+Jawabannya mengubah apa yang ditulis, bukan sekadar komentar:
+`--styling=plain` tidak menulis `tailwind.config.js`, mengeluarkan
+`tailwindcss`/`postcss`/`autoprefixer` dari `package.json`, dan menulis
+`src/index.css` dengan class yang benar-benar dipakai halaman contoh.
+`--template=blank` menulis satu `src/App.hyx` tanpa folder `src/pages`;
+`--template=blog` dan `--template=dashboard` membawa halamannya sendiri (dan
+`--layout` tidak ditanyakan untuk keduanya).
+
+Nilai yang tidak dikenal adalah error (`--styling=twind` keluar 2 dan tidak
+menulis apa pun), bukan diabaikan: setelah minta lain lalu di-scaffold Tailwind
+adalah kegagalan yang paling buang waktu.
 
 Jalankan `hydra doctor` dulu kalau build bermasalah — dia melaporkan node, npm,
 bun, penemuan config dan jumlah sumber. `hydra watch` menulis ke `watch-out/`,
@@ -507,7 +575,7 @@ Modul `.hyx` bisa dilihat TypeScript, jadi proyek campuran ikut ter-cek lintas
 batas. Jalankan sekali, dan ulangi setiap parameter komponen berubah:
 
 ```bash
-npx hydra types        # menulis src/Widget.hyx.d.ts di samping src/Widget.hyx
+npx hydrascript types  # menulis src/Widget.hyx.d.ts di samping src/Widget.hyx
 ```
 
 Nama berkasnya itu kontraknya: TypeScript mencari `<file>.hyx.d.ts` di samping
@@ -571,7 +639,7 @@ Ketujuhnya adalah `optionalDependencies` dari `hydrascript`, jadi npm memasang
 persis satu yang cocok dengan mesinnya dan melewati sisanya. Addon adalah compiler
 in-process (`bin/hydra.node`); tanpa itu — dua target musl — CLI dipanggil sebagai
 subprocess per berkas, yang jalan di mana saja. Bedanya 0,025 ms versus ~7 ms per
-kompilasi di `vite dev`, bukan antara jalan dan tidak.
+kompilasi di `hydra dev`, bukan antara jalan dan tidak.
 
 Kalau platformmu tidak ada di tabel itu, `bin/hydra.js` gagal dengan menyebut
 triple yang ia cari dan dua jalan keluarnya, bukan error loader yang tidak
@@ -579,32 +647,45 @@ menyebut apa pun. Untuk membangun dari sumber:
 
 ```bash
 git clone https://github.com/hanxthvy/hydrascript.git
+cd hydrascript
+npm run build:compiler
+```
+
+Atau manual — addon dibangun terpisah, bukan hasil samping `cargo build`:
+
+```bash
 cd hydrascript/compiler-rs
-cargo build --release
+cargo build --release --locked
 cp target/release/hydra ../bin/hydra
-cp target/release/libhydra.so ../bin/hydra.node
+cargo rustc --profile addon --locked --lib --features node-addon --crate-type cdylib
+cp target/addon/libhydra.so ../bin/hydra.node
 ```
 
 Kebutuhan: Node 22+ (`engines` menegakkannya; runner memakai `WebSocket`
-global), Rust 1.75+ (edisi 2021) untuk membangun compiler.
-`npm install` membawa esbuild, PostCSS, Tailwind dan Autoprefixer, yang dimuat
-runner dari `node_modules` proyek itu sendiri.
+global), Rust 1.90+ untuk membangun compiler (yang dipakai CI).
+`npm install` membawa esbuild; PostCSS, Tailwind dan Autoprefixer **tidak**
+dipasang framework — proyek yang mau memakainya memasangnya sendiri.
 
 ---
 
 ## Dukungan editor
 
-`editors/vscode` menyediakan penyorotan sintaks dan diagnostik compiler inline.
-Salin atau symlink ke `~/.vscode/extensions/hydrascript` lalu muat ulang. Dia
-memanggil biner `hydra` untuk diagnostik; tidak ada language server terpisah.
+`editors/vscode` menjalankan `hydra lsp` dan memetakan balasannya ke VS Code:
+diagnostik, hover, go-to-definition, rename lintas berkas, completion, signature
+help, snippet, validasi `hydraconfig.json`, perintah proyek, dan scaffold.
+
+```bash
+node editors/vscode/scripts/package-vsix.mjs      # -> dist/hydrascript-0.2.0.vsix
+code --install-extension dist/hydrascript-0.2.0.vsix
+```
 
 ---
 
 ## Pengujian
 
 ```bash
-cd compiler-rs && cargo test          # 428 tes: 291 unit + 137 integrasi
-node --test packages/cli/*.test.mjs   # 255 tes CLI/runtime, sebagian terhadap browser nyata
+cd compiler-rs && cargo test          # 435 tes: 298 unit + 137 integrasi
+node --test packages/cli/*.test.mjs   # 310 tes CLI/runtime, sebagian terhadap browser nyata
 node benchmarks/measure.mjs           # angka yang dikutip di atas
 bash scripts/hx-examples-check.sh     # build semua proyek examples/
 ```
@@ -658,7 +739,7 @@ di sini biar bisa dibantah, bukan ditebak.
 - **Dua target musl tidak mengirim addon in-process.** Cargo menolak `cdylib`
   untuk target itu, jadi `bin/hydra.node` tidak ada di sana dan compiler berjalan
   sebagai subprocess. Benar di mana saja, lebih lambat per kompilasi di
-  `vite dev`.
+  `hydra dev`.
 - **Pembulatan mengikuti Python, sampai ke tie-nya.** `format(1.5, ".0f")` = `2`
   dan `format(0.5, ".0f")` = `0`: tie ke digit genap, dinilai terhadap ekspansi
   biner eksak. `toFixed` membulatkan tie menjauh dari nol, jawaban berbeda untuk
@@ -708,6 +789,7 @@ versinya target, dan urutannya bagian yang jujur.
 | 0.15.0 | `hydra init` interaktif, dan Fast Refresh selesai tuntas (markup hasil edit masuk ke pohon hidup dengan state hook utuh) | rilis |
 | 0.15.1 | Pengerasan, tanpa perubahan API: satu batas kegagalan per request, render di dalam konteks request, tanpa stack trace di produksi, static serving aman dari symlink, diagnostik linear | rilis |
 | 0.16.0 | `cookies`, `session`, `set_header` di `hydra/server`; middleware untuk request halaman (`server.middlewarePages`); `sitemap.xml`/`robots.txt` dari `site` | rilis |
+| 0.16.1 | `veil()`: obfuscate literal publik supaya tidak bisa di-grep di `dist/` | rilis |
 
 ### Streaming, tepatnya
 

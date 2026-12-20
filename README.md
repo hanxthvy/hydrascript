@@ -16,10 +16,10 @@ HydraScript compiles indentation-based `.hyx` files to React TSX and `.hys` file
 to plain JavaScript. The compiler is a Rust binary; a small Node runner wraps
 esbuild, PostCSS and Tailwind to produce a site.
 
-**Status: 0.16.0, pre-1.0.** The compiler, file-based router, prerendering,
+**Status: 0.16.1, pre-1.0.** The compiler, file-based router, prerendering,
 server rendering, cookies and sessions, language server, Fast Refresh, and test runner are implemented
-and covered by 428 Rust tests (291 unit + 137 integration) and 271 Node tests
-across 35 suites. The language syntax is frozen (see below); what ships between
+and covered by 435 Rust tests (298 unit + 137 integration) and 310 Node tests
+across 38 suites. The language syntax is frozen (see below); what ships between
 now and 1.0 is polish and production hardening, not new constructs.
 
 All roadmap targets are shipped — see [Roadmap](#roadmap).
@@ -396,7 +396,7 @@ esbuild directly — there is no `vite.config.ts`, and nothing needs one.
 
 | Command | Does |
 |---|---|
-| `hydra dev` | Build, serve, rebuild on change, live-reload the browser |
+| `hydra dev` | Build, serve, rebuild on change, Fast Refresh in the browser |
 | `hydra build` | Production bundle into `dist/`, pre-render static routes, run the runtime gate |
 | `hydra preview` | Serve a finished `dist/` exactly as a host would |
 
@@ -550,13 +550,15 @@ $ hydra init my-app
   Template
   ❯ 1. App — routing by file, several pages (recommended)
     2. Blank — one page, one component, no router
+    3. Blog — post list, /blog/[slug], loader + static_params
+    4. Dashboard — table, filters, modal form (client only)
 
   Styling
   ❯ 1. Tailwind — utility classes, configured in hydraconfig.json
     2. PostCSS — your own plugin list, no Tailwind
     3. Plain CSS — no transform step at all
 
-  Layout
+  Layout        (asked only when the template has pages)
   ❯ 1. Pages — one file per URL under src/pages (recommended)
     2. Single — one page, no file-based router
 
@@ -574,18 +576,21 @@ hydra init my-app --yes                      # defaults, no prompts
 
 | Flag | Values | Default |
 | --- | --- | --- |
-| `--template=` | `app`, `blank` | `app` |
+| `--template=` | `app`, `blank`, `blog`, `dashboard` | `app` |
 | `--styling=` (alias `--css=`) | `tailwind`, `postcss`, `plain` | `tailwind` |
 | `--layout=` | `pages`, `single` | `pages` |
 | `--ssg=` | `true`, `false` | `true` |
 | `--types=` | `true`, `false` | `true` |
 | `--yes`, `-y` | — | prompts only when a terminal is attached |
+| `--dry-run` | — | print the files that would be written, write nothing |
+| `--force` | — | overwrite an existing `hydraconfig.json` |
 
 The answer changes what is written, not just a comment: `--styling=plain` omits
 `tailwind.config.js`, leaves `tailwindcss`/`postcss`/`autoprefixer` out of
 `package.json`, and writes `src/index.css` with the classes the generated page
 actually uses. `--template=blank` writes a single `src/App.hyx` and no
-`src/pages` folder.
+`src/pages` folder; `--template=blog` and `--template=dashboard` ship their own
+pages (and `--layout` is not asked for them).
 
 An unknown value is an error (`--styling=twind` exits 2 and writes nothing)
 rather than being ignored, because scaffolding Tailwind after someone asked for
@@ -602,7 +607,7 @@ the boundary. Generate the declarations once, and again whenever a component's
 parameters change:
 
 ```bash
-npx hydra types        # writes src/Widget.hyx.d.ts next to src/Widget.hyx
+npx hydrascript types  # writes src/Widget.hyx.d.ts next to src/Widget.hyx
 ```
 
 The filename is the contract: TypeScript looks for `<file>.hyx.d.ts` beside
@@ -677,7 +682,7 @@ These are `optionalDependencies` of `hydrascript`, so npm installs exactly the o
 that matches the machine and skips the rest. The addon is the in-process compiler
 (`bin/hydra.node`); without it — the two musl targets — the CLI is spawned per
 file instead, which works everywhere and is the difference between 0.025 ms and
-~7 ms per compile in `vite dev`, not between working and not working.
+~7 ms per compile in `hydra dev`, not between working and not working.
 
 If a platform is missing from that table, `bin/hydra.js` fails with the triple it
 wanted and the two ways out, rather than a loader error that names nothing. To
@@ -685,14 +690,22 @@ build from source anyway:
 
 ```bash
 git clone https://github.com/hanxthvy/hydrascript.git
+cd hydrascript
+npm run build:compiler
+```
+
+Or by hand — the addon is a separate build, not a by-product of `cargo build`:
+
+```bash
 cd hydrascript/compiler-rs
-cargo build --release
+cargo build --release --locked
 cp target/release/hydra ../bin/hydra
-cp target/release/libhydra.so ../bin/hydra.node
+cargo rustc --profile addon --locked --lib --features node-addon --crate-type cdylib
+cp target/addon/libhydra.so ../bin/hydra.node
 ```
 
 Requirements: Node 22+ (`engines` enforces it; the runner uses the global
-`WebSocket`), Rust 1.75+ (edition 2021) to build the compiler.
+`WebSocket`), Rust 1.90+ to build the compiler (what CI builds with).
 `npm install` brings esbuild, which is the one thing a build cannot do without.
 PostCSS, Tailwind and Autoprefixer are **not** installed by the framework: a
 project that wants them installs them, exactly like any other tool. See
@@ -800,8 +813,8 @@ binary: `check`/`fmt`/`types` belong to the binary, the runner owns the commands
 ## Testing
 
 ```bash
-cd compiler-rs && cargo test          # 428 tests: 291 unit + 137 integration
-node --test packages/cli/*.test.mjs   # 271 CLI/runtime tests, some against a real browser
+cd compiler-rs && cargo test          # 435 tests: 298 unit + 137 integration
+node --test packages/cli/*.test.mjs   # 310 CLI/runtime tests, some against a real browser
 node --test editors/vscode/test/*.test.mjs  # the extension: LSP, scaffolds, snippets
 node benchmarks/measure.mjs           # the numbers quoted above
 node benchmarks/compile.mjs           # what the compile cache and the pool buy
@@ -921,7 +934,7 @@ here so it can be argued with rather than guessed at.
   targets exist for exactly the systems that cannot meet the floor.
 - **The two musl targets ship no in-process addon.** Cargo refuses a `cdylib`
   for those targets, so `bin/hydra.node` is absent there and the compiler runs as
-  a subprocess. Correct everywhere, slower per compile in `vite dev`.
+  a subprocess. Correct everywhere, slower per compile in `hydra dev`.
 - **Rounding is Python's, to the tie.** `format(1.5, ".0f")` is `2` and
   `format(0.5, ".0f")` is `0`: ties go to the even digit, judged against the
   value's exact binary expansion. `toFixed` rounds ties away from zero, which is
@@ -971,6 +984,7 @@ dates; the version numbers are targets and the order is the honest part.
 | 0.15.0 | Interactive `hydra init`, and Fast Refresh completed (live markup swap into mounted tree while preserving hook state) | shipped |
 | 0.15.1 | Hardening, no API change: one failure boundary per request, render inside the request context, no stack traces in production, symlink-safe static serving, linear-time diagnostics | shipped |
 | 0.16.0 | `cookies`, `session` and `set_header` in `hydra/server`; middleware for page requests (`server.middlewarePages`); `sitemap.xml`/`robots.txt` from `site` | shipped |
+| 0.16.1 | `veil()`: obfuscate a public literal so it is not greppable in `dist/` | shipped |
 
 ### Streaming, precisely
 

@@ -12,4 +12,5 @@ runs `git init` unless `--git=false`.
 Templates: `app`, `blank`, `blog`, `dashboard`. All `hydra init` flags are
 forwarded. `--help` lists them.
 
-Needs Node 18+ and, for the install step, the package manager you chose.
+Needs Node 18+ to run this script; the `hydrascript` it installs needs Node 22+.
+For the install step, the package manager you chose.

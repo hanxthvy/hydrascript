@@ -17,7 +17,7 @@ Thank you for contributing to HydraScript. This document outlines the developmen
 ## 2. Setting Up the Development Environment
 
 Prerequisites:
-- **Rust**: 1.75+ (edition 2021)
+- **Rust**: 1.90+ (edition 2021; what CI builds with)
 - **Node.js**: v22+ (`engines` enforced)
 - **Linux / macOS / Windows**
 

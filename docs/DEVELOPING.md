@@ -57,10 +57,14 @@ The npm package ships two artifacts and both must be refreshed together: the CLI
 other and you get a build that disagrees with itself.
 
 ```bash
-cd compiler-rs && cargo build --release
+cd compiler-rs
+cargo build --release --locked
 cp target/release/hydra ../bin/hydra
-cp target/release/libhydra.so ../bin/hydra.node
+cargo rustc --profile addon --locked --lib --features node-addon --crate-type cdylib
+cp target/addon/libhydra.so ../bin/hydra.node
 ```
+
+`npm run build:compiler` runs these two builds in one go.
 
 `Cargo.lock` must be committed whenever the version changes; CI builds with
 `--locked` and fails otherwise.

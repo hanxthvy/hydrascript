@@ -116,18 +116,13 @@ membuat SSG punya alasan untuk dipakai.
 Diverifikasi kalau: `dist/about/index.html` memuat `<title>` yang benar, dan
 `view-source` halaman itu bukan cangkang kosong.
 
-**Sudah dikirim** (lihat `CHANGELOG.md`, bagian Unreleased). Yang berubah dari
-rencana di atas: `use_head({...})` TIDAK dibuat. Satu sumber saja — ekspor
-`meta` di berkas halaman — dan hanya dua kunci, `title` dan `description`; kunci
-ketiga adalah error build yang menyebut namanya, bukan nilai yang tidak pernah
-sampai ke halaman. `meta` dibaca dari sumber halaman saat scan, bukan dengan
-mengimpor halaman: compiler meng-emit `meta` sebagai `const` lokal, bukan
-ekspor.
-
-Yang TIDAK dikerjakan, dan disebut di README: metadata yang bergantung pada URL
-(`/blog/hello` ingin "hello" di judulnya) bukan metadata statis — cangkang route
-dinamis tetap memakai judul aplikasi. Tidak ada open-graph, twitter card,
-canonical, atau structured data.
+**Sudah dikirim** (lihat `CHANGELOG.md` 0.10). Yang berubah dari rencana di atas:
+`use_head({...})` TIDAK dibuat. Satu sumber saja — ekspor `meta` di berkas
+halaman — plus `metadata(event)` di `.server.hys` untuk judul yang bergantung
+pada URL (`title`, `description`, `canonical`, `og:`/`twitter:`). `meta` dibaca
+dari sumber halaman saat scan, bukan dengan mengimpor halaman: compiler
+meng-emit `meta` sebagai `const` lokal, bukan ekspor. Structured data
+(`application/ld+json`) tetap tidak didukung.
 
 ### F6. SSG per-route `SELESAI`
 
@@ -356,9 +351,7 @@ Ditulis di README sebagai keputusan, bukan sebagai kekurangan:
 - `/var/www/hanz` punya `src/hydra.hys`, sedangkan `hydra` adalah specifier
   kontrak compiler dan README melarangnya. Begitu F1 memindai `src/`, ini harus
   dilaporkan sebagai error yang jelas. Sudah ada satu pengguna nyata di disk.
-- `hydraconfig.json` belum punya kunci direktori route. F1 harus menambahkan
-  `"routes": "./src/pages"` ke `schema.json` supaya tidak jadi konvensi yang
-  hanya hidup di dalam kode.
+- `hydraconfig.json` sudah punya kunci `"routes"` di `schema.json` (F1 selesai).
 - Manifest route akan jadi sumber kebenaran kedua di samping kode. Pola di repo
   ini sudah punya jawabannya (`build.rs` menurunkan daftar helper runtime dari
   `runtime/hydra.ts` dan gagal kalau file itu hilang): manifest harus dihasilkan
@@ -450,8 +443,8 @@ lewat `scripts/fast-refresh-probe.mjs`:
 
 ## Status saat ini
 
-Versi: **0.16.0**.
+Versi: **0.16.1**.
 Seluruh target roadmap dari v0.6 sampai v0.15 telah selesai dirilis dan diverifikasi.
 Tidak ada target yang berstatus `open`, `next`, atau `unreleased`.
-Cakupan pengujian: **428 tes Rust** (291 unit + 137 integrasi) dan **271 tes
-Node** di 33 suite. Sintaks bahasa tetap beku di 0.3.
+Cakupan pengujian: **435 tes Rust** (298 unit + 137 integrasi) dan **310 tes
+Node** di 38 suite. Sintaks bahasa tetap beku di 0.3.

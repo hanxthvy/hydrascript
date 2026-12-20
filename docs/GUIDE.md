@@ -13,21 +13,21 @@ reference when you need the detail and the exact behaviour.
 
 **`hydra dev`, `build` and `preview` use esbuild, not Vite.** No `vite.config.ts`
 is needed. The CSS pipeline is the project's choice, and every form it can take
-is described under [Styling](#styling).
+is described under [Styling in the README](../README.md#styling).
 
 | Command | Does |
 |---|---|
-| `hydra dev` | Builds, serves, rebuilds on change, live-reloads the browser |
+| `hydra dev` | Builds, serves, rebuilds on change, Fast Refresh in the browser |
 | `hydra build` | Production build: hashed assets, minified CSS, SSG |
 | `hydra preview` | Serves `dist/` (builds first if it is missing) |
 | `hydra run <file.hys>` | Executes a script in-process |
 
-**On "HMR":** `hydra dev` watches `src/`, rebuilds, and **reloads the page in the
-browser over a websocket** — no dependency, no browser extension. Measured
-save-to-reload is **~190 ms** on this repo, median of 3 edits
-(`node benchmarks/dev-reload.mjs`); the first build is ~1.4 s. What it does *not* do is preserve component state across a
-change: a successful edit reloads, it does not hot-swap the module. Calling that
-React Fast Refresh would be wrong, so this README calls it live reload.
+**On "HMR":** `hydra dev` watches `src/`, rebuilds, and tells the browser over a
+websocket — no dependency, no browser extension. Measured save-to-reload is
+**~190 ms** on this repo (`node benchmarks/dev-reload.mjs`); the first build is
+~1.4 s. A changed component is swapped in place with hook state preserved (Fast
+Refresh); when the module cannot be re-imported the client falls back to a full
+page reload.
 
 **A failed rebuild does not reload.** It sends the error to the page instead, so
 the console shows the compiler's message with the file and line, and you keep the
@@ -147,12 +147,11 @@ component Dashboard():
 { "rendering": { "ssg": false } }
 ```
 
-A **dynamic** route (`[slug]`) has no single page to build, so it is skipped and
-named in the build log. That is deliberate, not a gap: SSR for dynamic routes
-needs a server at request time, and the static build does not have one. The
-four example projects still set `"ssg": false` — each is a single-page app
-exercising the runtime, not a site with URLs a crawler would want, so
-pre-rendering them would demonstrate the feature without exercising it.
+A **dynamic** route (`[slug]`) gets one page per instance when its `.server.hys`
+exports `static_params()`; without it the route is skipped and named in the
+build log. Four of the five example projects still set `"ssg": false` — each is
+a single-page app exercising the runtime, not a site with URLs a crawler would
+want, so pre-rendering them would demonstrate the feature without exercising it.
 
 If a project has `src/pages` but its `App` never calls `Router()`, nothing is
 pre-rendered: with no router there is no route to pre-render, and the build says
@@ -192,14 +191,11 @@ a local `const`, not an export, so importing would not carry it — and a page i
 client module, so importing it during the build would run its imports in node,
 across the boundary `.server.hys` exists to keep.
 
-**Not done, deliberately:** a `title`/`description` that depends on the URL
-(`/blog/hello` wanting "hello" in its title) cannot be static metadata, and this
-does not pretend otherwise — a dynamic route's static shell has the app's title
-and the client sets the page's after hydration. A `rendering = "csr"` page is the
-same trade from the other side: it has no static HTML at all, so its title shows
-up when the client mounts. There is no open-graph, twitter card, canonical or
-structured-data support; those are separate promises about a page and each needs
-its own verifiable statement.
+**A title that depends on the URL** goes in `metadata(event)` on the page's
+`.server.hys` (see "Pre-rendering, per route" above); `meta = {...}` is for a
+route whose title is the same for every instance. A `rendering = "csr"` page has
+no static HTML at all, so its `meta` is applied on the client when it mounts.
+There is no structured-data (`application/ld+json`) support.
 
 ## Data: `loader` and `action`
 
@@ -866,12 +862,13 @@ GET /blog/hello   ->  a full page, server-rendered, with the loader's data
 GET /blog/world   ->  a full page with ITS data, not hello's
 ```
 
-Two rules keep that honest, and both come from the runtime having one
-module-global seed:
+Two rules keep that honest. Per-request state lives in an `AsyncLocalStorage`
+store, not a module global, so concurrent requests cannot see each other's
+props or route table:
 
-1. **Loading and rendering are separate calls**, and nothing may `await` between
-   the render and `renderToString`. Otherwise two concurrent requests interleave
-   and the second page renders with the first one's props.
+1. **Loading and rendering run inside one request context** (`withRequest`).
+   Everything the render reads — `use_loader`, `use_path`, the route table —
+   comes from that store.
 2. **Identity is the full URL.** `/blog/a` and `/blog/b` match the same pattern,
    so the inlined payload carries `url` as well as `pattern`, and the client only
    trusts a payload for the URL it is rendering.

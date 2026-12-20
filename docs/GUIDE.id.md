@@ -24,14 +24,14 @@ membutuhkan `vite.config.ts`, `tailwind.config.ts` maupun `postcss.config.js`.
 | `hydra run <file.hys>` | Menjalankan skrip in-process |
 
 Artefak, header respons, kompresi, dan batas platform ada di
-[`docs/DEPLOYING.md`](docs/DEPLOYING.md).
+[`docs/DEPLOYING.md`](DEPLOYING.md).
 
-**Soal "HMR":** `hydra dev` memantau `src/`, build ulang, dan **memuat ulang
-halaman di browser lewat websocket** — tanpa dependensi, tanpa ekstensi, sekitar
-**~190 ms** dari simpan ke reload, median 3 edit (`node benchmarks/dev-reload.mjs`); build pertama ~1,4 detik. Yang *tidak* ia lakukan adalah mempertahankan
-state komponen melintasi perubahan: edit yang berhasil memuat ulang halaman, bukan
-menukar modul di tempat. Menyebutnya React Fast Refresh akan salah, jadi README
-ini menyebutnya live reload.
+**Soal "HMR":** `hydra dev` memantau `src/`, build ulang, dan mengirim sinyal ke
+browser lewat websocket — tanpa dependensi, tanpa ekstensi, sekitar **~190 ms**
+dari simpan ke reload (`node benchmarks/dev-reload.mjs`); build pertama ~1,4
+detik. Komponen yang berubah disegarkan di tempat dengan state hook tetap utuh
+(Fast Refresh); kalau modul tidak bisa di-impor ulang, browser jatuh ke reload
+penuh.
 
 **Build ulang yang gagal tidak memuat ulang.** Error-nya dikirim ke halaman,
 jadi console menampilkan pesan compiler beserta berkas dan barisnya, dan kamu
@@ -102,11 +102,11 @@ component Dashboard():
 { "rendering": { "ssg": false } }
 ```
 
-Route **dinamis** (`[slug]`) tidak punya satu halaman untuk dibangun, jadi ia
-dilewati dan disebut namanya di log build. Itu sengaja, bukan celah: SSR untuk
-route dinamis butuh server saat request, dan build statis tidak punya itu. Empat
-proyek contoh masih memakai `"ssg": false` — masing-masing adalah satu-halaman
-yang menguji runtime, bukan situs dengan URL yang diinginkan crawler.
+Route **dinamis** (`[slug]`) punya satu halaman per instance kalau modul
+`.server.hys`-nya mengekspor `static_params()`; tanpa itu ia dilewati dan
+disebut namanya di log build. Empat dari lima proyek contoh masih memakai
+`"ssg": false` — masing-masing adalah satu-halaman yang menguji runtime, bukan
+situs dengan URL yang diinginkan crawler.
 
 Kalau proyek punya `src/pages` tapi `App`-nya tidak pernah memanggil `Router()`,
 tidak ada yang dipra-render: tanpa router tidak ada route untuk dipra-render, dan
@@ -147,12 +147,11 @@ bukan dengan mengimpor halaman. Compiler meng-emit `meta` level modul sebagai
 modul klien, jadi mengimpornya saat build berarti menjalankan impor-impornya di
 node, melewati batas yang justru dijaga `.server.hys`.
 
-**Yang sengaja belum:** metadata yang bergantung pada URL (`/blog/hello` ingin
-"hello" di judulnya) bukan metadata statis, dan ini tidak berpura-pura sebaliknya
-— cangkang route dinamis memakai judul aplikasi, dan klien memasang judul
-halamannya setelah hidrasi. Tidak ada open-graph, twitter card, canonical, atau
-structured data; masing-masing adalah klaim terpisah tentang sebuah halaman dan
-butuh pernyataannya sendiri tentang apa yang membuatnya benar.
+**Metadata yang bergantung pada URL** ada di sisi server, lewat `metadata(event)`
+di `.server.hys` — lihat bagian SSG per route di atas. `meta = {...}` tetap untuk
+halaman yang judulnya satu untuk semua route. Lihat
+[panduan bahasa Inggris](GUIDE.md#metadata-meta) untuk `metadata(event)` dan
+daftar kuncinya.
 
 ## Data: `loader` dan `action`
 
@@ -204,9 +203,10 @@ menambah field: `event.params`, `event.url`, `event.query` (punya `.get()`), dan
 kedua berkasnya**, karena loader yang tak pernah dipanggil hampir selalu salah
 nama berkas.
 
-**Belum selesai:** loader tidak jalan ulang saat navigasi *sisi klien* — JSON
-yang di-inline itulah yang klien punya sampai halaman dimuat ulang. Itu, dan SSR
-untuk route dinamis, adalah bagian berikutnya; lihat roadmap.
+Loader **jalan ulang saat navigasi klien**: URL yang belum pernah di-render di
+server mengambil datanya dari `/__hydra/data` (`refresh()` memaksa pengambilan
+ulang untuk route yang sama). Lihat [panduan bahasa Inggris](GUIDE.md) untuk
+detailnya.
 
 Keluaran build: `dist/index.html`, `dist/assets/index-<hash>.js`,
 `dist/assets/index.css`, plus chunk untuk `import()` dinamis.
