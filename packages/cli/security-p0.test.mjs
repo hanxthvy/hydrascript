@@ -407,3 +407,137 @@ test('SEC-06: .env may not set HYDRA_*, NODE_ENV or PORT', () => {
     'PORT',
   ]);
 });
+
+// ---------------------------------------------------------------------------
+// Audit slice B — server fixes owning runner/ssr/api-routes/actions/hmr
+// ---------------------------------------------------------------------------
+
+test('M7: a symlink inside dist/ to a dotfile is not served', async () => {
+  const dir = makeDir({
+    'index.html': '<html><body>ok</body></html>',
+    '.hydra-build.json': '{"secret":1}',
+  });
+  fs.symlinkSync(path.join(dir, '.hydra-build.json'), path.join(dir, 'link.json'));
+  await withServer(dir, {}, async (port) => {
+    const res = await request(port, { path: '/link.json' });
+    assert.equal(res.status, 404);
+    assert.ok(!res.body.includes('secret'));
+  });
+});
+
+test('M6: an https allowlist entry refuses an http origin (no downgrade)', async () => {
+  const { crossOriginRefused } = await import('./runner.mjs');
+  const req = (origin) => ({ method: 'POST', headers: { origin } });
+  assert.equal(crossOriginRefused(req('https://app.example.com'), { allowedOrigins: ['https://app.example.com'] }), false);
+  assert.equal(crossOriginRefused(req('http://app.example.com'), { allowedOrigins: ['https://app.example.com'] }), true);
+  // http-entry -> https-origin stays allowed (TLS-terminating proxy).
+  assert.equal(crossOriginRefused(req('https://app.example.com'), { allowedOrigins: ['http://app.example.com'] }), false);
+});
+
+test('H6: serverOptions carries allowedOrigins and headers for every command', async () => {
+  const { serverOptions } = await import('./runner.mjs');
+  const config = {
+    base: '/',
+    server: { allowedOrigins: ['https://a.example'], headers: { 'X-Test': '1' }, cors: true, bodyLimit: '2mb' },
+  };
+  const opts = serverOptions('/proj', config, { version: '1', sha: 'x' });
+  assert.deepEqual(opts.allowedOrigins, ['https://a.example']);
+  assert.deepEqual(opts.headers, { 'X-Test': '1' });
+  assert.equal(opts.cors, true);
+  assert.equal(opts.bodyLimit, '2mb');
+  assert.equal(opts.configPath, '/proj/hydraconfig.json');
+});
+
+test('H7: a throwing action is answered 500 through failRequest, with no unhandled rejection', async () => {
+  const dir = makeDir();
+  // A real bundle path: `handleAction` requires a FILE, and the point of the
+  // fix is that its rejection is awaited rather than escaping as an unhandled
+  // rejection that Node 22 turns into a process exit.
+  const bundle = path.join(dir, 'actions.test.cjs');
+  fs.writeFileSync(
+    bundle,
+    'module.exports.actionFor = () => ({ fn: async () => { throw new Error("action blew up"); } , params: {}, pattern: "/x" });\n',
+  );
+  let unhandled = null;
+  const onUnhandled = (e) => (unhandled = e);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await withServer(dir, { actions: bundle }, async (port) => {
+      const res = await request(port, { method: 'POST', path: '/x', body: 'a=1' });
+      assert.equal(res.status, 500, res.body);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled, null, `unhandled rejection: ${unhandled && unhandled.message}`);
+    });
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('M1: a dotted last segment is a page, not a static file', async () => {
+  const { isPageRequest } = await import('./api-routes.mjs');
+  assert.equal(isPageRequest('GET', '/dashboard/john.doe'), true);
+  assert.equal(isPageRequest('GET', '/assets/app.js'), false);
+  assert.equal(isPageRequest('GET', '/api/x'), false);
+});
+
+test('M5: an unserializable loader answer is a 500 envelope, not 200', async () => {
+  const dir = makeDir();
+  const ssr = {
+    available: true,
+    async load() {
+      return { pattern: '/x', data: { n: 1n } };
+    },
+  };
+  await withServer(dir, { ssr }, async (port) => {
+    const res = await request(port, { path: '/__hydra/data?url=/x' });
+    assert.equal(res.status, 500);
+    assert.match(res.body, /data_unserializable/);
+  });
+});
+
+test('M2: a rendered page carries Vary: Cookie, Authorization', async () => {
+  const dir = makeDir();
+  const ssr = {
+    available: true,
+    match: () => null,
+    async renderPage() {
+      return { pattern: '/x', data: null, html: '<div>x</div>', document: '<html><body><div id="root">x</div></body></html>', meta: null, intent: null };
+    },
+    renderToPipeableStream: null,
+  };
+  await withServer(dir, { ssr }, async (port) => {
+    const res = await request(port, { path: '/dynamic', headers: { accept: 'text/html' } });
+    assert.equal(res.status, 200, res.body);
+    assert.match(String(res.headers.vary || ''), /Cookie/);
+    assert.match(String(res.headers.vary || ''), /Authorization/);
+  });
+});
+
+test('L3: the HMR client tag carries the nonce and an id-based guard', async () => {
+  const { injectHmrClient } = await import('./hmr.mjs');
+  const html = '<html><body><div id="root"></div><script src="/assets/index-abc.js"></script><p>/__hydra/hmr</p></body></html>';
+  const once = injectHmrClient(html, '/__hydra/hmr', 'N0NCE');
+  assert.match(once, /<script id="__hydra_hmr" nonce="N0NCE">/);
+  // A page that merely MENTIONS the path still gets the client...
+  assert.match(once, /new WebSocket|WebSocket/);
+  // ...but the injected tag is not added twice.
+  const twice = injectHmrClient(once, '/__hydra/hmr', 'N0NCE');
+  assert.equal((twice.match(/__hydra_hmr/g) || []).length, 1);
+});
+
+test('H9: readBody rejects once when the client aborts mid-body', async () => {
+  const { readBody } = await import('./actions.mjs');
+  const { Readable } = await import('node:stream');
+  const req = new Readable({ read() {} });
+  const p = readBody(req, 1024);
+  req.push('ab');
+  req.destroy();
+  req.emit('aborted');
+  await assert.rejects(p, (e) => e.code === 'request_aborted');
+  // The normal path still resolves with the text.
+  const okReq = new Readable({ read() {} });
+  const p2 = readBody(okReq, 1024);
+  okReq.push('hello');
+  okReq.push(null);
+  assert.equal(await p2, 'hello');
+});

@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 
 import { runBuild } from './runner.mjs';
 import { parseDotEnv, loadProjectEnv, clientEnvViolations } from './env.mjs';
-import { scanApiRoutes, apiResult } from './api-routes.mjs';
+import { scanApiRoutes, apiResult, apiBundleSource } from './api-routes.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
@@ -488,6 +488,147 @@ test('--target takes exactly node and static, and a static build LISTS what it d
     assert.deepEqual(record.api, ['/api/hello']);
   } finally {
     console.log = original;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Audit slice B — API routing, env, streaming and server options
+// ---------------------------------------------------------------------------
+
+test('H1/H2: static API route beats param beats catch-all, and __proto__ is an own param', async () => {
+  const dir = project({ middleware: false, env: false });
+  const write = (rel) =>
+    fs.writeFileSync(
+      path.join(dir, 'src', 'api', rel),
+      '# [xihanzu-NR]\nexport def get(req):\n    return {}\n',
+    );
+  try {
+    for (const rel of [
+      'users/me.hys',
+      'users/[id].hys',
+      'users/[...rest].hys',
+      '[__proto__].hys',
+      'x/[...__proto__].hys',
+    ]) {
+      fs.mkdirSync(path.dirname(path.join(dir, 'src', 'api', rel)), { recursive: true });
+      write(rel);
+    }
+    const table = scanApiRoutes(dir);
+    assert.deepEqual(table.errors, []);
+    // Most specific first: a literal segment outranks a param, which outranks
+    // a catch-all. The alphabetical order this replaced put `/api/users/*`
+    // first and `/api/users/me` was answered by the catch-all.
+    const order = table.routes.map((r) => r.pattern);
+    assert.ok(order.indexOf('/api/users/me') < order.indexOf('/api/users/:id'), order.join(' '));
+    assert.ok(order.indexOf('/api/users/:id') < order.indexOf('/api/users/*'), order.join(' '));
+    assert.ok(order.indexOf('/api/x/*') < order.indexOf('/api/:__proto__'), order.join(' '));
+    const src = apiBundleSource(table, null, null);
+    const tmp = path.join(dir, 'api-check.mjs');
+    // Execute the GENERATED matcher, not a reimplementation of it.
+    fs.writeFileSync(
+      tmp,
+      src
+        .replace(/^import \* as (__api_\d+) from .*;$/gm, 'const $1 = {};')
+        .replace(/^import \* as __middleware from .*;$/gm, 'const __middleware = {};'),
+      'utf8',
+    );
+    {
+      const m = await import(`${tmp}?t=${Date.now()}`);
+      assert.equal(m.match('/api/users/me').route.file, 'src/api/users/me.hys');
+      assert.equal(m.match('/api/users/42').route.file, 'src/api/users/[id].hys');
+      assert.deepEqual(m.match('/api/users/42').params, { id: '42' });
+      assert.equal(m.match('/api/users/a/b').route.file, 'src/api/users/[...rest].hys');
+      assert.deepEqual(m.match('/api/users/a/b').params, { rest: ['a', 'b'] });
+
+      const own = m.match('/api/constructor');
+      assert.ok(own, 'param route matched');
+      assert.equal(Object.getPrototypeOf(own.params), Object.prototype);
+
+      const proto = m.match('/api/x/a');
+      assert.ok(proto, 'catch-all matched');
+      assert.equal(Object.getPrototypeOf(proto.params), Object.prototype, 'prototype must not be replaced');
+      const desc = Object.getOwnPropertyDescriptor(proto.params, '__proto__');
+      assert.ok(desc, '__proto__ must be an own param');
+      assert.deepEqual(desc.value, ['a']);
+
+      const single = scanApiRoutes(dir).routes.find((r) => r.pattern === '/api/:__proto__');
+      assert.ok(single.segments.at(-1).name === '__proto__');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('H3: duplicate or malformed API routes fail the build', async () => {
+  const dir = project({ middleware: false, env: false });
+  try {
+    fs.mkdirSync(path.join(dir, 'src', 'api', 'users'), { recursive: true });
+    const write = (rel) =>
+      fs.writeFileSync(
+        path.join(dir, 'src', 'api', rel),
+        '# [xihanzu-NR]\nexport def get(req):\n    return {}\n',
+      );
+    write('users/[id].hys');
+    write('users/[slug].hys');
+    await assert.rejects(
+      () => runBuild(dir, { target: 'node', mode: 'production' }),
+      /both answer \/api\/users\/:(id|slug)/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('H4: import.meta.env.DEV/PROD/MODE/SSR/BASE_URL are allowed; secrets are not', () => {
+  const code = [
+    'const a = import.meta.env.DEV;',
+    'const b = import.meta.env.PROD;',
+    'const c = import.meta.env.MODE;',
+    'const d = import.meta.env.SSR;',
+    'const e = import.meta.env.BASE_URL;',
+    'const f = import.meta.env.SECRET;',
+  ].join('\n');
+  const found = clientEnvViolations(code);
+  assert.deepEqual(
+    found.map((v) => `${v.reason}:${v.name}`),
+    ['secret:SECRET'],
+  );
+});
+
+test('H8: copyDirRecursive does not follow a symlink out of public/', async () => {
+  const { copyDirRecursive } = await import('./runner.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-copy-'));
+  try {
+    const pub = path.join(dir, 'public');
+    const out = path.join(dir, 'dist');
+    fs.mkdirSync(pub, { recursive: true });
+    fs.writeFileSync(path.join(dir, '.env'), 'SECRET=1\n');
+    fs.writeFileSync(path.join(pub, 'ok.txt'), 'ok');
+    fs.symlinkSync(path.join(dir, '.env'), path.join(pub, 'leak'));
+    copyDirRecursive(pub, out);
+    assert.equal(fs.readFileSync(path.join(out, 'ok.txt'), 'utf8'), 'ok');
+    assert.equal(fs.existsSync(path.join(out, 'leak')), false, 'the symlink target must not be copied');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L4: an empty real env var is not overridden by .env, and cwd is normalized', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-env2-'));
+  try {
+    fs.writeFileSync(path.join(dir, '.env'), 'EMPTY=file\nOTHER=file\n', 'utf8');
+    const target = { EMPTY: '' };
+    loadProjectEnv(`${dir}/./`, target);
+    assert.equal(target.EMPTY, '', 'a deploy setting FOO= wins over the file');
+    assert.equal(target.OTHER, 'file');
+    // A second call through a different spelling of the same path sees its own
+    // keys as file-owned and can delete them.
+    fs.writeFileSync(path.join(dir, '.env'), 'OTHER=new\n', 'utf8');
+    const out2 = loadProjectEnv(dir, target);
+    assert.equal(target.OTHER, 'new');
+    assert.deepEqual(out2.applied, ['OTHER']);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

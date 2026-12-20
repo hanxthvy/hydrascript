@@ -361,3 +361,20 @@ test('a nested catch-all and a sibling param are not a conflict', () => {
   assert.deepEqual(table.errors_diagnostics, []);
   assert.deepEqual(table.routes.map((r) => r.pattern).sort(), ['/docs/*', '/docs/intro']);
 });
+
+test('O5: generated page imports follow the configured routes directory', () => {
+  // `routes: "app/pages"` used to generate `../src/pages/...`, which esbuild
+  // could not resolve — a build that only worked for the default layout.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-routes-cfg-'));
+  try {
+    const pages = path.join(root, 'app', 'pages');
+    fs.mkdirSync(pages, { recursive: true });
+    fs.writeFileSync(path.join(pages, 'index.hyx'), '# [xihanzu-NR]\n');
+    const table = scanRoutes(pages);
+    const src = routesModuleSource(table, { cwd: root });
+    assert.match(src, /from "\.\.\/app\/pages\/index\.hyx"/, src.slice(0, 400));
+    assert.doesNotMatch(src, /src\/pages/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

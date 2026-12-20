@@ -22,6 +22,12 @@ import { fileURLToPath } from 'node:url';
 import { runBuild, serveDirectory } from './runner.mjs';
 import { createRenderer, SERVER_BUNDLE } from './ssr.mjs';
 
+// `runBuild` now pins `NODE_ENV` to the build's mode (L1), so a production
+// build here is a production process — and the 5xx policy then redacts the
+// detail these tests are ABOUT. `HYDRA_EXPOSE_ERRORS=1` is the documented
+// switch for exactly that: a non-public server that wants the message.
+process.env.HYDRA_EXPOSE_ERRORS = '1';
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
 const REACT = path.join(REPO, 'examples', 'blog', 'node_modules');

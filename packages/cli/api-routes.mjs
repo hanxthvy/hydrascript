@@ -39,13 +39,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 import { readBody, requestFor } from './actions.mjs';
 import { httpIntent, sendHttpIntent, sendError } from './http.mjs';
 import { newHeaderBag, flushHeaderBag } from './headers-out.mjs';
 import { routesEsbuildPlugin } from './router.mjs';
+import { compareRoutes, matchRoute } from '../../runtime/router-core.js';
+
+export { matchRoute };
 
 const require = createRequire(import.meta.url);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+/** The shared matcher, as a specifier esbuild resolves from the generated entry. */
+const ROUTER_CORE = path.resolve(HERE, '../../runtime/router-core.js').split(path.sep).join('/');
 
 /** The HTTP methods a route may export. `OPTIONS` is answered by the server. */
 export const API_METHODS = ['get', 'post', 'put', 'patch', 'delete'];
@@ -194,9 +201,12 @@ export function scanApiRoutes(cwd) {
     }
   }
 
-  // Stable order so the printed table and the build log do not shuffle between
-  // runs: `readdirSync` order is the filesystem's, not the project's.
-  result.routes.sort((a, b) => a.pattern.localeCompare(b.pattern));
+  // Most specific first, the SAME comparator the page router uses. An
+  // alphabetical sort put `[...rest]` above `me`, so `/api/users/me` answered
+  // from the catch-all with `{rest:["me"]}` — the wrong handler with the wrong
+  // params, and no error anywhere. `matchRoute` stops at the first match, so
+  // this order IS the routing decision.
+  result.routes.sort(compareRoutes);
   return result;
 }
 
@@ -294,6 +304,11 @@ export function apiBundleSource(table, middlewareAbs, hooksAbs = null) {
     '// the node target. Edit the .hys files, not this one.',
     '',
   ];
+  // ONE matcher: the generated copy of `matchSegments` was ~45 lines that had
+  // to be kept in step with `runtime/router-core.js` and was not — it assigned
+  // `params[seg.name] = value`, so `[__proto__].hys` silently dropped the
+  // param and `[...__proto__].hys` REPLACED the params prototype.
+  lines.push(`import { matchRoute } from ${JSON.stringify(ROUTER_CORE)};`);
   const ids = new Map();
   table.routes.forEach((r, i) => {
     const id = `__api_${i}`;
@@ -342,32 +357,7 @@ export function apiBundleSource(table, middlewareAbs, hooksAbs = null) {
   lines.push('');
   lines.push('/** The route for a URL, or null. */');
   lines.push('export function match(url) {');
-  lines.push('  for (const route of routes) {');
-  lines.push('    const params = matchSegments(split(url), route.segments);');
-  lines.push('    if (params) return { route, params };');
-  lines.push('  }');
-  lines.push('  return null;');
-  lines.push('}');
-  lines.push('function split(url) {');
-  lines.push('  const clean = ("/" + String(url || "/").replace(/^\\/+/, "")).replace(/\\/+$/, "");');
-  lines.push('  return clean === "/" ? [] : clean.slice(1).split("/");');
-  lines.push('}');
-  lines.push('function matchSegments(parts, pattern) {');
-  lines.push('  const params = {};');
-  lines.push('  let i = 0;');
-  lines.push('  for (const seg of pattern) {');
-  lines.push('    if (seg.kind === "catchall") {');
-  lines.push('      const rest = parts.slice(i);');
-  lines.push('      if (rest.length === 0 && !seg.optional) return null;');
-  lines.push('      params[seg.name] = rest;');
-  lines.push('      return params;');
-  lines.push('    }');
-  lines.push('    if (i >= parts.length) return null;');
-  lines.push('    if (seg.kind === "param") params[seg.name] = parts[i];');
-  lines.push('    else if (seg.value !== parts[i]) return null;');
-  lines.push('    i += 1;');
-  lines.push('  }');
-  lines.push('  return i === parts.length ? params : null;');
+  lines.push('  return matchRoute(url, routes);');
   lines.push('}');
   lines.push('');
   return lines.join('\n');
@@ -831,13 +821,26 @@ export async function handlePageMiddleware(req, res, url, bundlePath, options = 
  *
  * One definition, exported, so the runner and the docs cannot disagree about
  * which requests middleware sees.
+ *
+ * The extension test is on the LAST segment, and a dot in a segment is not a
+ * file: `/dashboard/john.doe` is a valid page URL whose parameter happens to
+ * contain a dot, and treating it as static let it skip an auth guard the
+ * middleware was written to enforce. Only a known asset extension counts.
  */
+const PAGE_EXCLUDED_EXTENSIONS = new Set([
+  '.js', '.mjs', '.cjs', '.css', '.map', '.json', '.html', '.txt', '.xml', '.webmanifest',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.svg', '.ico',
+  '.woff', '.woff2', '.ttf', '.otf', '.mp4', '.webm', '.mp3', '.pdf', '.wasm',
+]);
+
 export function isPageRequest(method, reqPath) {
   if (method !== 'GET' && method !== 'HEAD') return false;
   if (reqPath.startsWith('/api/') || reqPath === '/api') return false;
   if (reqPath === '/__hydra' || reqPath.startsWith('/__hydra/')) return false;
   const last = reqPath.split('/').pop() || '';
-  return !last.includes('.');
+  const dot = last.lastIndexOf('.');
+  if (dot === -1) return true;
+  return !PAGE_EXCLUDED_EXTENSIONS.has(last.slice(dot).toLowerCase());
 }
 
 /**

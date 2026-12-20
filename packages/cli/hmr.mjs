@@ -239,13 +239,18 @@ export function injectHmrClient(html, path = '/__hydra/hmr', nonce = null) {
       `  <script${nonce ? ` nonce="${nonce}"` : ''}>window.__hydra_entry = ${JSON.stringify(entry[1])};</script>\n  </body>`,
     );
   }
-  if (html.includes(path)) return html;
+  // Detect the INJECTED tag, not the path: a docs page quoting
+  // `/__hydra/hmr` in prose made this skip the injection and the page stopped
+  // reloading.
+  if (html.includes('id="__hydra_hmr"')) return html;
   // The client CONCATENATES this value onto `location.host`, so it must begin with
   // a slash. It was `'__hydra/hmr'`, which produced
   // `ws://host:port__hydra/hmr` — an invalid URL, so the HMR socket never opened
   // and every save needed a manual refresh while the terminal said "Development
   // mode active". Substituted as a quoted literal so a custom path still works.
-  const tag = `<script>${HMR_CLIENT.replace("'__hydra/hmr'", JSON.stringify(path))}</script>`;
+  const tag =
+    `<script id="__hydra_hmr"${nonce ? ` nonce="${nonce}"` : ''}>` +
+    `${HMR_CLIENT.replace("'__hydra/hmr'", JSON.stringify(path))}</script>`;
   if (html.includes('</body>')) {
     return html.replace('</body>', `  ${tag}\n  </body>`);
   }

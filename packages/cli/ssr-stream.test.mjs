@@ -194,3 +194,43 @@ test('the loader data tag is written after the markup, not before', async () => 
     await new Promise((r) => server.close(r));
   }
 });
+
+test('H5: a shell that throws answers 500, not a truncated 200', async () => {
+  const dir = project();
+  fs.writeFileSync(
+    path.join(dir, 'src', 'pages', 'blog', 'boom.hyx'),
+    'component Boom():\n    raise ValueError("shell exploded")\n',
+  );
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    await runBuild(dir, {});
+  } finally {
+    process.chdir(cwd);
+  }
+  const ssr = await createRenderer({
+    cwd: dir,
+    bundlePath: path.join(dir, SERVER_BUNDLE),
+    shellPath: path.join(dir, 'dist', 'index.html'),
+  });
+  assert.ok(ssr.available, ssr.reason);
+  const { server, port } = await serveDirectory(path.join(dir, 'dist'), 5393, '127.0.0.1', {
+    version: '0.0.0',
+    ssr,
+  });
+  try {
+    const res = await collect(port, '/blog/boom');
+    const body = res.chunks.map((c) => c.data).join('');
+    // The stream must not have committed 200 before the shell rendered: the
+    // failure has to reach the buffered path, which produces a real 500 page.
+    assert.equal(res.status, 500, body.slice(0, 300));
+    assert.ok(
+      !String(res.headers['transfer-encoding'] || '').includes('chunked') ||
+        res.chunks.length > 0,
+      'a failed shell must not be announced as a streaming response',
+    );
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

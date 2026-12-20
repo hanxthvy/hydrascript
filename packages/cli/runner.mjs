@@ -39,7 +39,8 @@ import {
 } from './api-routes.mjs';
 import { attachSocketServer, injectHmrClient } from './hmr.mjs';
 import { CompileCache, CompilePool, cacheDirFor, shouldPool, sourceFilesUnder } from './compile-cache.mjs';
-import { handleDataRequest, createRenderer, SERVER_BUNDLE } from './ssr.mjs';
+import { compilerDir, compilerPaths, findCompilerPath } from './compiler-paths.mjs';
+import { handleDataRequest, createRenderer, SERVER_BUNDLE, dataTag, injectData } from './ssr.mjs';
 import { newHeaderBag, flushHeaderBag } from './headers-out.mjs';
 import {
   findTestFiles,
@@ -203,18 +204,7 @@ async function loadBundlerDeps(cwd) {
 }
 
 function findNativeAddon() {
-  // No absolute paths: this file ships with the package, so anything anchored
-  // to the author's home directory works on exactly one machine and silently
-  // picks up a stranger's binary everywhere else.
-  // `HYDRA_COMPILER_DIR` is set by `bin/hydra.js` when the binary came from a
-  // per-platform package, which keeps its addon next to its own `hydra`.
-  const compilerDir = process.env.HYDRA_COMPILER_DIR || path.join(HERE, '../../bin');
-  const candidates = [
-    process.env.HYDRA_NATIVE,
-    path.join(compilerDir, 'hydra.node'),
-  ].filter(Boolean);
-
-  for (const c of candidates) {
+  for (const c of compilerPaths().addons) {
     if (fs.existsSync(c)) {
       try {
         return selfRequire(c);
@@ -232,14 +222,7 @@ function findNativeAddon() {
  * cannot end up using different binaries.
  */
 function findCliBinary() {
-  const candidates = [
-    process.env.HYDRA_COMPILER,
-    path.join(HERE, '../../bin/hydra'),
-  ].filter(Boolean);
-  for (const bin of candidates) {
-    if (fs.existsSync(bin)) return bin;
-  }
-  return null;
+  return findCompilerPath('cli');
 }
 
 /**
@@ -263,7 +246,7 @@ function compilerIdentityKey() {
   if (compilerIdentity !== null) return compilerIdentity;
   try {
     const h = createHash('sha256');
-    const dir = process.env.HYDRA_COMPILER_DIR || path.join(HERE, '../../bin');
+    const dir = compilerDir();
     for (const f of ['hydra', 'hydra.node']) {
       const p = path.join(dir, f);
       h.update(fs.existsSync(p) ? createHash('sha256').update(fs.readFileSync(p)).digest('hex') : 'missing');
@@ -277,11 +260,7 @@ function compilerIdentityKey() {
 }
 
 function cliFallbackCompile(file, source) {
-  const candidates = [
-    process.env.HYDRA_COMPILER,
-    path.join(HERE, '../../bin/hydra'),
-  ].filter(Boolean);
-  for (const bin of candidates) {
+  for (const bin of compilerPaths().clis) {
     if (fs.existsSync(bin)) {
       try {
         const out = execFileSync(bin, ['--json', '--stdin', file], {
@@ -656,7 +635,7 @@ function createHydraEsbuildPlugin(options = {}) {
   return plugin;
 }
 
-function copyDirRecursive(src, dest, opts = {}) {
+export function copyDirRecursive(src, dest, opts = {}) {
   if (!fs.existsSync(src)) return;
   const skip = opts.skip || new Set();
   fs.mkdirSync(dest, { recursive: true });
@@ -665,6 +644,13 @@ function copyDirRecursive(src, dest, opts = {}) {
     const srcPath = path.join(src, entry.name);
     if (skip.has(srcPath)) continue;
     const destPath = path.join(dest, entry.name);
+    // A symlink is NOT copied. `copyFileSync` follows it, so `public/leak ->
+    // ../.env` became a clean-named regular file in dist/ and the dotfile
+    // guard never saw a dot. Skipping is loud; following is a leak.
+    if (entry.isSymbolicLink()) {
+      console.warn(`[hydra] public/${entry.name} is a symlink; not copied (a link can point outside public/)`);
+      continue;
+    }
     if (entry.isDirectory()) {
       copyDirRecursive(srcPath, destPath, opts);
     } else {
@@ -715,39 +701,6 @@ function appComponentPath(cwd, entryPoint) {
  * never wrote, which names the symptom and not the cause. The cause is always
  * one of two things, and both have a different fix, so both are named.
  */
-/**
- * Put a route's loader result into the HTML as JSON, where the client can read it.
- *
- * `<script type="application/json" id="__hydra_data__">`. A script tag rather
- * than a data attribute because the payload can be any JSON the loader returned,
- * and an attribute would mean escaping it into a string that then has to be
- * parsed anyway. `</script>` inside the JSON is escaped so a loader returning
- * HTML cannot close the tag early.
- */
-function injectLoaderData(html, pattern, data, url = pattern) {
-  // `url`, not only `pattern`, and it is load-bearing.
-  //
-  // Two URLs can match the same pattern (`/blog/a` and `/blog/b` both hit
-  // `/blog/[slug]`), so a payload keyed only by pattern cannot tell the client
-  // whether the data it holds belongs to the URL it is looking at. During SSG
-  // there is one URL per pattern and it never showed; the moment a server
-  // renders per REQUEST it does, and the page would hydrate with another URL's
-  // data.
-  const payload = JSON.stringify({ pattern, url, data: data === undefined ? null : data })
-    .replace(/</g, '\\u003c')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
-  const tag = `<script type="application/json" id="__hydra_data__">${payload}</script>`;
-  // Function replacers: the payload is JSON, and `String.replace` reads `$&`,
-  // `` $` `` and `$'` in a replacement STRING as "the match" / "before" / "after".
-  // A query value of `$'` was enough to splice the rest of the document into the
-  // hydration payload and make it unparseable.
-  if (html.includes('id="__hydra_data__"')) {
-    return html.replace(/<script type="application\/json" id="__hydra_data__">[\s\S]*?<\/script>/, () => tag);
-  }
-  return html.includes('</body>') ? html.replace('</body>', () => `  ${tag}\n  </body>`) : html + `\n${tag}\n`;
-}
-
 /**
  * Drop `process` "never bound" warnings that are only environment reads.
  *
@@ -1502,7 +1455,10 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
   // `mode` drives the environment shims, and nothing else. Explicit caller >
   // hydraconfig > the default for the command (dev / production).
   const mode = opts.mode || config.mode || (opts.dev ? 'development' : 'production');
-  if (mode === 'development') process.env.NODE_ENV = 'development';
+  // Both directions. Setting only `development` left an in-process `preview` or
+  // library build running with `NODE_ENV=development` after a `dev`, which
+  // switched off 5xx detail redaction on a production build.
+  process.env.NODE_ENV = mode === 'production' ? 'production' : 'development';
   // The compiler reads this to decide whether to emit the dev-time refresh
   // boundary. It is a separate switch from NODE_ENV on purpose: a `preview` of a
   // production build must NOT carry the boundary, and a dev server must.
@@ -1687,6 +1643,16 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
   const apiTable = scanApiRoutes(cwd);
   for (const ig of apiTable.ignored) {
     console.log(`[hydra] src/api: ignoring ${ig.file} — ${ig.reason}`);
+  }
+  // Mirrors the page router: a duplicate or malformed API route used to be
+  // collected and never read, so the build exited 0 with one endpoint missing
+  // or mis-picked and no diagnostic anywhere.
+  if (apiTable.errors.length > 0) {
+    throw new Error(
+      `[hydra] src/api route discovery failed:\n  ` +
+        apiTable.errors.map((e) => `${e.file}: ${e.reason}`).join('\n  ') +
+        `\n= fix the files above, or delete them`,
+    );
   }
   if (apiTable.routes.length > 0 || fs.existsSync(path.join(cwd, MIDDLEWARE_FILE))) {
     console.log(
@@ -2761,10 +2727,9 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
                 }
               }
               const html = applyMeta(
-                injectLoaderData(
+                injectData(
                   withBundle(inject(sourceHtml, rendered)),
-                  route.pattern,
-                  out && out.data,
+                  dataTag(route.pattern, route.pattern, out && out.data),
                 ),
                 routeMeta,
               );
@@ -3489,25 +3454,10 @@ export async function runServe(cwd = process.cwd(), opts = {}) {
 
   console.log(`[hydra] Serving ${path.relative(cwd, outDir) || 'dist'}/ (target ${buildTarget})`);
   const served = await serveDirectory(outDir, port, host, {
-    base: normalizeBase(config.base),
-    proxy: config.server?.proxy,
+    ...serverOptions(cwd, config, opts),
     actions: readActionBundle(cwd),
     ssr: renderer,
     api: readApiBundle(cwd),
-    bodyLimit: config.server?.bodyLimit,
-    allowedOrigins: config.server?.allowedOrigins,
-    rateLimit: config.server?.rateLimit,
-    trustProxy: config.server?.trustProxy,
-    // Off by default: middleware used to see `/api` only, and turning it on
-    // for pages silently would change what an existing project answers.
-    // `server.middlewarePages: true` is the one-line opt-in.
-    pageMiddleware: config.server?.middlewarePages === true,
-    accessLog: config.server?.accessLog === true,
-    cors: config.server?.cors,
-    headers: config.server?.headers,
-    version: opts.version,
-    sha: opts.sha,
-    configPath: path.join(cwd, 'hydraconfig.json'),
     portFallback: false,
   });
 
@@ -3558,7 +3508,7 @@ export async function runServe(cwd = process.cwd(), opts = {}) {
  * Ini BUKAN pengganti autentikasi. Ia menutup satu kelas serangan (CSRF lewat
  * form/fetch lintas situs) dan tidak menyentuh yang lain.
  */
-function crossOriginRefused(req, opts = {}) {
+export function crossOriginRefused(req, opts = {}) {
   const method = (req.method || 'GET').toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false;
 
@@ -3587,13 +3537,15 @@ function crossOriginRefused(req, opts = {}) {
     return !allowed.some((entry) => {
       try {
         const a = new URL(String(entry).includes('://') ? String(entry) : `//${entry}`, 'http://localhost');
-        // Scheme is compared only when both sides name one, so an http/https flip
-        // behind a TLS-terminating proxy does not refuse a real form post.
+        // Scheme is compared only when both sides name one, and the only
+        // allowed mismatch is http-entry -> https-origin: a TLS-terminating
+        // proxy makes the origin https while the allowlist entry says http.
+        // The reverse (an https entry accepting an http origin) is a
+        // downgrade, not a proxy, and it used to be accepted.
         const schemeOk =
           !String(entry).includes('://') ||
           a.protocol === parsed.protocol ||
-          (a.protocol === 'http:' && parsed.protocol === 'https:') ||
-          (a.protocol === 'https:' && parsed.protocol === 'http:');
+          (a.protocol === 'http:' && parsed.protocol === 'https:');
         return schemeOk && a.host === parsed.host;
       } catch {
         return false;
@@ -3740,6 +3692,14 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
    */
   const pageCache = new Map();
   const PAGE_CACHE_MAX_ENTRIES = 200;
+  // The key a rendered page is cached under. `req.url` verbatim split the same
+  // page into one entry per query-string spelling and per absolute-URI form; the
+  // path plus the query it was rendered for is the whole identity.
+  const pageCacheKey = (urlPath, search) => urlPath + (search ? `?${search}` : '');
+  // `Vary` on EVERY rendered page, cached or not. The body depends on the
+  // request's cookies and authorization header, and a shared cache storing the
+  // anonymous copy would hand it to a logged-in visitor.
+  const RENDERED_VARY = 'Cookie, Authorization';
   // `hydra preview` serves a frozen artifact: a busy port means the build is
   // still correct but there is nothing to serve it on. Silently staying up
   // holding no port is what let a process manager restart the whole thing
@@ -4218,7 +4178,10 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     // handler, because the alternative is serving index.html to a POST, which
     // "succeeds" and does nothing.
     if ((req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') && opts.actions) {
-      handleAction(req, res, reqPath, rawUrl, opts.actions, {
+      // Awaited: `handleAction` is async, so a rejection after its own try
+      // blocks was an unhandled rejection Node 22 turns into a process exit —
+      // `handleRequest(...).catch(failRequest)` never saw it.
+      await handleAction(req, res, reqPath, rawUrl, opts.actions, {
         bodyLimit: bodyLimitBytes,
         allowedOrigins: opts.allowedOrigins,
       });
@@ -4355,20 +4318,6 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     // Pemeriksaan dilakukan pada path RELATIF terhadap root yang disajikan,
     // bukan pada URL mentah, supaya `..` yang sudah dinormalisasi tidak
     // menyamarkan segmen tersembunyi.
-    const relSegments = path
-      .relative(rootDir, filePath)
-      .split(path.sep)
-      .filter(Boolean);
-    // `.well-known` is the one dot-directory that is PUBLIC by protocol: ACME
-    // HTTP-01, `apple-app-site-association`, security.txt. Blocking it made the
-    // built-in server unable to complete a Let's Encrypt challenge.
-    const isWellKnown = relSegments[0] === '.well-known';
-    if (!isWellKnown && relSegments.some((seg) => seg.startsWith('.'))) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Not Found');
-      return;
-    }
-
     // Symlink containment.
     //
     // `path.resolve` normalises `..` but follows nothing, and the read does. So
@@ -4403,6 +4352,24 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     let exists = servedPath !== null;
     if (servedPath !== null) filePath = servedPath;
 
+    // The dotfile guard runs on the RESOLVED path, after the containment check.
+    // Before, `dist/link -> .hydra-build.json` passed: the URL segment was
+    // clean and the target only became visible after `realpath`.
+    //
+    // Diperiksa per SEGMEN, bukan hanya nama berkas terakhir. `path.basename`
+    // untuk `/.private/config.json` menghasilkan `config.json` -- tidak
+    // diawali titik -- sehingga direktori tersembunyi di tengah path lolos.
+    const relSegments = path.relative(realRoot, filePath).split(path.sep).filter(Boolean);
+    // `.well-known` is the one dot-directory that is PUBLIC by protocol: ACME
+    // HTTP-01, `apple-app-site-association`, security.txt. Blocking it made the
+    // built-in server unable to complete a Let's Encrypt challenge.
+    const isWellKnown = relSegments[0] === '.well-known';
+    if (!isWellKnown && relSegments.some((seg) => seg.startsWith('.'))) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
+
     if (!exists) {
       const isNavigation = req.method === 'GET' || req.method === 'HEAD';
       // A request that asked for a FILE (`/assets/app.js`, `/logo.png`) is not
@@ -4433,12 +4400,14 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
           // Before the renderer: a fresh entry means the loader does not run at
           // all, which is the entire point of caching. `If-None-Match` is
           // answered here too, so a returning visitor transfers headers only.
-          const cachedPage = pageCache.get(rawUrl);
+          const cacheKey = pageCacheKey(reqPath, rawUrl.slice(queryAt === -1 ? rawUrl.length : queryAt + 1));
+          const cachedPage = pageCache.get(cacheKey);
           if (cachedPage && cachedPage.expires > Date.now() && !req.headers.cookie) {
             if (req.headers['if-none-match'] === cachedPage.etag) {
               res.writeHead(304, {
                 ETag: cachedPage.etag,
                 'Cache-Control': cachedPage.cacheControl,
+                Vary: RENDERED_VARY,
                 ...baseHeaders(),
               });
               res.end();
@@ -4450,6 +4419,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
               ...baseHeaders(),
               ETag: cachedPage.etag,
               'Cache-Control': cachedPage.cacheControl,
+              Vary: RENDERED_VARY,
             });
             res.end(cachedPage.body);
             return;
@@ -4489,9 +4459,20 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
           const hdrsB = newHeaderBag();
           const reqB = requestFor(req, rawUrl, '');
           reqB._headers = hdrsB;
-          const streamed = !wantCache && opts.ssr.renderPageStream
-            ? await opts.ssr.renderPageStream(rawUrl, { request: reqB })
-            : null;
+          // A shell that throws rejects here BEFORE any byte or status was
+          // written. Fall through to the buffered path so the failure is the
+          // same real 500 page the buffered render produces, not a truncated 200.
+          let streamed = null;
+          if (!wantCache && opts.ssr.renderPageStream) {
+            try {
+              streamed = await opts.ssr.renderPageStream(rawUrl, { request: reqB });
+            } catch (streamErr) {
+              console.error(
+                `[hydra] SSR stream shell failed for ${reqPath}: ${streamErr && streamErr.message ? streamErr.message : streamErr}`,
+              );
+              streamed = null;
+            }
+          }
           if (streamed && streamed.intent) {
             flushHeaderBag(res, hdrsB, streamed.intent.status);
             sendHttpIntent(res, streamed.intent);
@@ -4503,6 +4484,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
               'Content-Type': 'text/html; charset=utf-8',
               ...baseHeaders(),
               'Cache-Control': 'no-store',
+              Vary: RENDERED_VARY,
               // Chunked, explicitly: a Content-Length would promise a size this
               // response does not know until the last boundary resolves.
               'Transfer-Encoding': 'chunked',
@@ -4551,7 +4533,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
                 const oldest = pageCache.keys().next().value;
                 if (oldest !== undefined) pageCache.delete(oldest);
               }
-              pageCache.set(rawUrl, {
+              pageCache.set(cacheKey, {
                 body,
                 etag,
                 cacheControl,
@@ -4563,7 +4545,12 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
             // `If-None-Match` on a page rendered just now: the ETag is over the
             // body we are about to send, so a match is a real "unchanged".
             if (req.headers['if-none-match'] === etag) {
-              res.writeHead(304, { ...baseHeaders(), ETag: etag, 'Cache-Control': cacheControl });
+              res.writeHead(304, {
+                ...baseHeaders(),
+                ETag: etag,
+                'Cache-Control': cacheControl,
+                Vary: RENDERED_VARY,
+              });
               res.end();
               return;
             }
@@ -4572,6 +4559,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
               ...baseHeaders(),
               ETag: etag,
               'Cache-Control': cacheControl,
+              Vary: RENDERED_VARY,
             });
             res.end(body);
             return;
@@ -5024,7 +5012,43 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
   });
 }
 
+/**
+ * The server options every command passes.
+ *
+ * `serve`, `preview` and `dev` each built their own object, and the two
+ * copies drifted: `preview` and `dev` never passed `server.allowedOrigins`
+ * (so an allowlisted cross-origin POST got 403 only there) or `server.headers`
+ * (so a CSP with `{nonce}` was not applied). One builder, so a new option
+ * cannot be added to one command and forgotten in the other two.
+ */
+export function serverOptions(cwd, config, opts = {}) {
+  return {
+    base: normalizeBase(config.base),
+    proxy: config.server?.proxy,
+    bodyLimit: config.server?.bodyLimit,
+    allowedOrigins: config.server?.allowedOrigins,
+    rateLimit: config.server?.rateLimit,
+    trustProxy: config.server?.trustProxy,
+    // Off by default: middleware used to see `/api` only, and turning it on
+    // for pages silently would change what an existing project answers.
+    pageMiddleware: config.server?.middlewarePages === true,
+    accessLog: config.server?.accessLog === true,
+    cors: config.server?.cors,
+    headers: config.server?.headers,
+    version: opts.version,
+    sha: opts.sha,
+    configPath: path.join(cwd, 'hydraconfig.json'),
+  };
+}
+
 export async function runPreview(cwd = process.cwd(), opts = {}) {
+  // `preview` is what production serves, so it is production by default — the
+  // same rule `runServe` follows. Inheriting `NODE_ENV=development` from the
+  // shell shipped internal 5xx messages on the "production" preview.
+  if (!process.env.NODE_ENV) {
+    if (process.env.HYDRA_DEV === '1') process.env.NODE_ENV = 'development';
+    else process.env.NODE_ENV = 'production';
+  }
   // `.env` again, because `preview` is a separate process from the build that
   // produced the artifact and `env()` reads `process.env` at call time.
   loadProjectEnv(cwd);
@@ -5070,23 +5094,10 @@ export async function runPreview(cwd = process.cwd(), opts = {}) {
     );
   }
   await serveDirectory(outDir, port, host, {
-    base: normalizeBase(config.base),
-    proxy: config.server?.proxy,
+    ...serverOptions(cwd, config, opts),
     actions: readActionBundle(cwd),
     ssr: renderer.available ? renderer : null,
     api: apiForPreview,
-    bodyLimit: config.server?.bodyLimit,
-    rateLimit: config.server?.rateLimit,
-    trustProxy: config.server?.trustProxy,
-    // Off by default: middleware used to see `/api` only, and turning it on
-    // for pages silently would change what an existing project answers.
-    // `server.middlewarePages: true` is the one-line opt-in.
-    pageMiddleware: config.server?.middlewarePages === true,
-    accessLog: config.server?.accessLog === true,
-    cors: config.server?.cors,
-    version: opts.version,
-    sha: opts.sha,
-    configPath: path.join(cwd, 'hydraconfig.json'),
   });
 }
 
@@ -5123,8 +5134,7 @@ export async function runDev(cwd = process.cwd(), opts = {}) {
 
   console.log('[hydra] Development mode active.');
   const served = await serveDirectory(outDir, port, host, {
-    base: normalizeBase(config.base),
-    proxy: config.server?.proxy,
+    ...serverOptions(cwd, config, opts),
     // Re-read on every dev build, because the bundle is regenerated per build.
     actions: readActionBundle(cwd),
     // `dev` is always the node target: a dev server that dropped `src/api`
@@ -5132,24 +5142,12 @@ export async function runDev(cwd = process.cwd(), opts = {}) {
     // for the artifact, not for the loop.
     api: readApiBundle(cwd),
     ssr: renderer.available ? renderer : null,
-    bodyLimit: config.server?.bodyLimit,
-    rateLimit: config.server?.rateLimit,
-    trustProxy: config.server?.trustProxy,
-    // Off by default: middleware used to see `/api` only, and turning it on
-    // for pages silently would change what an existing project answers.
-    // `server.middlewarePages: true` is the one-line opt-in.
-    pageMiddleware: config.server?.middlewarePages === true,
-    accessLog: config.server?.accessLog === true,
-    cors: config.server?.cors,
     // The dev server injects the HMR client into every HTML response, because
     // the build wrote the file and the page has to reach the browser with it.
     injectHtml: (html, nonce) => injectHmrClient(html, '/__hydra/hmr', nonce),
     // A dev server is meant to be reachable; a taken port is normal and the
     // right answer is the next one, not a dead terminal.
     portFallback: true,
-    version: opts.version,
-    sha: opts.sha,
-    configPath: path.join(cwd, 'hydraconfig.json'),
   });
 
   // Live reload. The rebuild already happened on every save; this is the part
@@ -5160,35 +5158,54 @@ export async function runDev(cwd = process.cwd(), opts = {}) {
   const srcDir = path.join(cwd, 'src');
   if (fs.existsSync(srcDir)) {
     let building = false;
+    // A save that lands WHILE a build is running used to be dropped by
+    // `if (building) return;` and the page stayed stale until the next edit.
+    // Remember it and run one more build when the current one finishes.
+    let queued = false;
     // A save fires several watch events; the last one is the one that matters,
     // so the rebuild is debounced rather than run per event.
     let timer = null;
+    const runRebuild = async () => {
+      if (building) {
+        queued = true;
+        return;
+      }
+      building = true;
+      try {
+        const buildInfo = await runBuild(cwd, { dev: true });
+        // A successful dev rebuild asks the client to REFRESH (swap the
+        // component implementations in place), not to reload. A full reload
+        // resets every component's state, which is the whole difference between
+        // live reload and Fast Refresh. `ok` remains the message for a plain
+        // reload, used when the client cannot refresh (no registry, a bundle
+        // that failed to re-import).
+        if (hmr) hmr.broadcast(JSON.stringify({ type: 'refresh', entry: buildInfo?.entryUrl }));
+      } catch (err) {
+        const message = err && err.message ? err.message : String(err);
+        console.error('[hydra] Build error:', message);
+        // The last good build stays. Reloading into a broken bundle would take
+        // away the working page the developer was looking at.
+        if (hmr) hmr.broadcast(JSON.stringify({ type: 'error', message }));
+      } finally {
+        building = false;
+        if (queued) {
+          queued = false;
+          runRebuild();
+        }
+      }
+    };
     const rebuild = () => {
       if (timer) clearTimeout(timer);
-      timer = setTimeout(async () => {
-        if (building) return;
-        building = true;
-        try {
-          const buildInfo = await runBuild(cwd, { dev: true });
-          // A successful dev rebuild asks the client to REFRESH (swap the
-          // component implementations in place), not to reload. A full reload
-          // resets every component's state, which is the whole difference between
-          // live reload and Fast Refresh. `ok` remains the message for a plain
-          // reload, used when the client cannot refresh (no registry, a bundle
-          // that failed to re-import).
-          if (hmr) hmr.broadcast(JSON.stringify({ type: 'refresh', entry: buildInfo?.entryUrl }));
-        } catch (err) {
-          const message = err && err.message ? err.message : String(err);
-          console.error('[hydra] Build error:', message);
-          // The last good build stays. Reloading into a broken bundle would take
-          // away the working page the developer was looking at.
-          if (hmr) hmr.broadcast(JSON.stringify({ type: 'error', message }));
-        } finally {
-          building = false;
-        }
-      }, 60);
+      timer = setTimeout(runRebuild, 60);
     };
-    fs.watch(srcDir, { recursive: true }, rebuild);
+    const watchers = [];
+    const watcher = fs.watch(srcDir, { recursive: true }, rebuild);
+    // No `error` listener is an unhandled 'error' event: an EPERM/ENOENT during
+    // a directory swap took the whole dev server down.
+    watcher.on('error', (err) => {
+      console.error(`[hydra] file watcher error: ${err && err.message ? err.message : err}`);
+    });
+    watchers.push(watcher);
 
     // `.env` is watched too, and separately, because it lives at the project
     // root: editing it is editing what the client bundle inlines and what the
@@ -5202,6 +5219,52 @@ export async function runDev(cwd = process.cwd(), opts = {}) {
         if (cur.mtimeMs === prev.mtimeMs) return;
         console.log('[hydra] .env changed — rebuilding');
         rebuild();
+      });
+      watchers.push({ close: () => fs.unwatchFile(envFile) });
+    }
+
+    const closeWatchers = () => {
+      for (const w of watchers) {
+        try {
+          w.close();
+        } catch {
+          /* already closed */
+        }
+      }
+    };
+    const onStop = () => {
+      closeWatchers();
+      if (hmr && typeof hmr.close === 'function') {
+        try {
+          hmr.close();
+        } catch {
+          /* already closed */
+        }
+      }
+      if (served && typeof served.server?.close === 'function') {
+        try {
+          served.server.close();
+        } catch {
+          /* already closed */
+        }
+      }
+    };
+    process.once('SIGTERM', onStop);
+    process.once('SIGINT', onStop);
+    if (served && served.server) {
+      // The test path closes the server directly rather than signalling the
+      // process; release the watchers with it so node can exit.
+      served.server.once('close', () => {
+        process.off('SIGTERM', onStop);
+        process.off('SIGINT', onStop);
+        closeWatchers();
+        if (hmr && typeof hmr.close === 'function') {
+          try {
+            hmr.close();
+          } catch {
+            /* already closed */
+          }
+        }
       });
     }
   }

@@ -392,11 +392,27 @@ export function notFoundFor(folder, table) {
   return null;
 }
 
-function importerSpecifier(file) {
-  // Path-safe, not URL-safe: this is a specifier esbuild resolves as a path, so
-  // `[slug].hyx` must stay literally that. See `esbuildSafe` for why
-  // percent-encoding the whole name looks right and breaks the build.
-  return esbuildSafe('../src/pages/' + file.split('/').join('/'));
+/**
+ * A page file as a specifier relative to the generated module.
+ *
+ * The pages directory is CONFIGURABLE (`config.routes`), and this used to be
+ * the literal `'../src/pages/'`: with `routes: "app/pages"` every generated
+ * import pointed at a directory that does not exist. Derived from the scanned
+ * table's own root, with the old path as the fallback when no project root is
+ * known (a table built in memory).
+ *
+ * Path-safe, not URL-safe: esbuild resolves this as a path, so `[slug].hyx`
+ * must stay literally that. See `esbuildSafe`.
+ */
+function importerSpecifier(file, pagesBase = '../src/pages') {
+  return esbuildSafe(pagesBase + '/' + file.split('/').join('/'));
+}
+
+/** The pages directory as a specifier from `<root>/.hydra/`. */
+function pagesBaseFor(table, cwd) {
+  if (!table || !table.root || !cwd) return '../src/pages';
+  const rel = path.relative(path.join(cwd, GENERATED_DIR), table.root).split(path.sep).join('/');
+  return rel === '' ? '.' : rel;
 }
 
 /**
@@ -417,6 +433,7 @@ function importerSpecifier(file) {
  * without a request the framework should not make.
  */
 export function routesModuleSource(table, { base = '/', cwd = null, split = false } = {}) {
+  const pagesBase = pagesBaseFor(table, cwd);
   // STATIC imports, not `() => import(...)`.
   //
   // The lazy form is the more obvious choice and it does not work: esbuild sees
@@ -448,7 +465,7 @@ export function routesModuleSource(table, { base = '/', cwd = null, split = fals
   for (const f of files) {
     const id = `__route_${identFor(f)}`;
     ref.set(f, id);
-    lines.push(`import * as ${id} from ${JSON.stringify(importerSpecifier(f))};`);
+    lines.push(`import * as ${id} from ${JSON.stringify(importerSpecifier(f, pagesBase))};`);
   }
   lines.push('');
   lines.push('function pick(mod) {');
@@ -524,7 +541,7 @@ export function routesModuleSource(table, { base = '/', cwd = null, split = fals
     lines.push('export const lazyPages = {');
     for (const r of table.routes) {
       lines.push(
-        `  ${JSON.stringify(r.pattern)}: () => import(${JSON.stringify(importerSpecifier(r.file))}),`,
+        `  ${JSON.stringify(r.pattern)}: () => import(${JSON.stringify(importerSpecifier(r.file, pagesBase))}),`,
       );
     }
     lines.push('};');
