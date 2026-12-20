@@ -500,18 +500,40 @@ export function navigate(to: string): void {
  */
 let i18n_catalog: Record<string, string> = {}
 
-/** Replace the catalog. Called with the parsed JSON (per locale, if wanted). */
+/**
+ * Replace the catalog. Called with the parsed JSON (per locale, if wanted).
+ *
+ * Inside a request's async context the catalog goes into that request's seed,
+ * not the module: a server that renders `?lang=en` and `?lang=id` at once would
+ * otherwise re-language whichever request called this last. The module slot is
+ * the browser's and the synchronous pre-render's, where there is no context to
+ * be concurrent with.
+ */
 export function set_i18n(catalog: Record<string, string> | null): void {
-  i18n_catalog = catalog && typeof catalog === 'object' ? { ...catalog } : {}
-  if (typeof globalThis !== 'undefined') (globalThis as any).__hydra_i18n = i18n_catalog
+  const next = catalog && typeof catalog === 'object' ? { ...catalog } : {}
+  const seed = currentSeed()
+  if (seed) {
+    seed.catalog = next
+    return
+  }
+  i18n_catalog = next
+  if (typeof globalThis !== 'undefined') (globalThis as any).__hydra_i18n = next
 }
 
 /** `t("nav.home", default="Home", {name: "Hanz"})` — a translation, or the key. */
 export function t(key: string, fallback: string | null = null, vars: Record<string, any> | null = null): string {
-  if (typeof globalThis !== 'undefined' && (globalThis as any).__hydra_i18n && Object.keys(i18n_catalog).length === 0) {
-    i18n_catalog = (globalThis as any).__hydra_i18n || {}
-  }
-  let out = Object.prototype.hasOwnProperty.call(i18n_catalog, key) ? i18n_catalog[key] : fallback === null ? key : fallback
+  // The per-request seed wins, because a server that renders two locales at once
+  // cannot put both in the module slot: the second `set_i18n` would re-language
+  // the first request's page. The module catalog is the browser's and the
+  // synchronous pre-render's answer; `globalThis.__hydra_i18n` (which the shell
+  // can inline) is only READ — assigning it back into the module slot is what
+  // made one request's catalog outlive it.
+  const seed = currentSeed()
+  const global = typeof globalThis !== 'undefined' ? (globalThis as any).__hydra_i18n : null
+  const catalog: Record<string, string> =
+    (seed && seed.catalog) ||
+    (Object.keys(i18n_catalog).length > 0 ? i18n_catalog : global && typeof global === 'object' ? global : i18n_catalog)
+  let out = Object.prototype.hasOwnProperty.call(catalog, key) ? catalog[key] : fallback === null ? key : fallback
   if (vars && typeof vars === 'object') {
     out = String(out).replace(/\{(\w+)\}/g, (whole, name) => (Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : whole))
   }
@@ -787,6 +809,12 @@ export interface SsrSeed {
   url?: string
   /** What the route's loader returned, for the page it renders. */
   data?: Record<string, any> | null
+  /**
+   * The catalog this request renders in, when a server picks one per request.
+   * In the seed rather than the module so two locales cannot overwrite each
+   * other; absent means "the module catalog", which is the browser's case.
+   */
+  catalog?: Record<string, string>
 }
 
 let ssr_seed: SsrSeed | null = null
@@ -863,6 +891,22 @@ function currentSeed(): SsrSeed | null {
 export function __seed_for_ssr(seed: SsrSeed): void {
   ssr_seed = seed
   if (seed.table) route_table_cache = seed.table
+  // The synchronous pre-render contract is "seed, build the element, render it"
+  // with no await in between, so a microtask is late enough to be useless to the
+  // render and early enough to keep this page's data out of the NEXT one. Before
+  // this, a path that did not clear the seed itself (`renderNotFound` in the
+  // server package) left its table and data in the module slot for the rest of
+  // the process, as the fallback seed for anything without an async context.
+  //
+  // A render that is still going in a LATER task is a stream, and a stream must
+  // hold the seed in an AsyncLocalStorage store instead (`withRequest`). The
+  // server package injects one and refuses to render without it, so this clear
+  // only ever ends a synchronous render — the SSG pass and the 404 page.
+  queueMicrotask(() => {
+    if (ssr_seed !== seed) return
+    ssr_seed = null
+    if (route_table_cache === seed.table) route_table_cache = undefined
+  })
 }
 
 /**
@@ -884,7 +928,9 @@ export function __with_ssr_seed<T>(seed: SsrSeed, fn: () => T): T {
       __clear_ssr_seed()
     }
   }
-  if (seed.table) route_table_cache = seed.table
+  // No `route_table_cache` write here: `get_route_table_sync` reads the store's
+  // own table (via `currentSeed`), and copying it into the module slot is what
+  // let one request's table outlive its store.
   return als!.run(seed, fn)
 }
 
@@ -1641,16 +1687,27 @@ export function use_query<T = any>(
     }
     return () => {
       entry.listeners.delete(notify)
-      // Only drop the refetch hook once no subscriber can service it.
-      if (entry.listeners.size === 0) entry.rerun = null
+      // Nothing is listening and nothing will refetch it: drop the entry, or a
+      // param-keyed query (`user:42`) keeps its data in the Map for the life of
+      // the tab while no component can ever read it again.
+      if (entry.listeners.size === 0) {
+        entry.rerun = null
+        if (query_cache.get(key) === entry) query_cache.delete(key)
+      }
     }
     // fn_ref is deliberately not a dependency: a fresh `fn` identity on every
     // render must not refetch. `deps` is the caller's contract for that.
   }, [key, ...deps])
 
-  useEffect(() => () => {
-    // Mark dead so an in-flight response for this component is ignored.
-    mounted.current = false
+  useEffect(() => {
+    // `true` on every setup, not once at creation: StrictMode runs mount →
+    // cleanup → mount on the same instance, and refs survive, so a cleanup-only
+    // flag leaves this dead for the component's whole life.
+    mounted.current = true
+    return () => {
+      // Mark dead so an in-flight response for this component is ignored.
+      mounted.current = false
+    }
   }, [])
 
   const entry = query_cache.get(key)
@@ -1701,7 +1758,12 @@ export function use_mutation<T = any, A extends any[] = any[]>(
   // Tracks the component's liveness so a late response after unmount does not
   // call setState — the classic mutation memory-leak warning.
   const alive = useRef(true)
-  useEffect(() => () => { alive.current = false }, [])
+  useEffect(() => {
+    // Reset on each setup for the same reason as `use_query`: a StrictMode
+    // remount must not inherit the previous setup's cleanup.
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
 
   const mutate = useCallback(async (...args: A): Promise<T | null> => {
     setState((s) => ({ ...s, loading: true, error: null }))
@@ -2000,7 +2062,12 @@ export function use_async<T = any>(fn: () => Promise<T> | T, deps: DependencyLis
   })
   const [nonce, setNonce] = useState(0)
   const alive = useRef(true)
-  useEffect(() => () => { alive.current = false }, [])
+  useEffect(() => {
+    // Reset on each setup for the same reason as `use_query`: a StrictMode
+    // remount must not inherit the previous setup's cleanup.
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
 
   useEffect(() => {
     let live = true
