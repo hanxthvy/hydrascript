@@ -30,6 +30,7 @@ OPTIONS:
   --ssg=true|false        pre-render pages at build time
   --types=true|false      emit TypeScript declarations (.d.ts)
   --yes, -y               take the defaults, ask nothing
+  --dry-run               print the files that would be written, write nothing
   --force                 overwrite an existing hydraconfig.json
   -h, --help              show this message
 
@@ -94,3 +95,5 @@ pub use stats::stats;
 
 // tools.rs asserts this template stays parseable.
 pub(crate) use templates::PACKAGE_JSON_TEMPLATE;
+
+pub use util::write_json_string;

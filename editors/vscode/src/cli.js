@@ -255,6 +255,12 @@ function templateFor(kind, rawName = '') {
   };
 }
 
+/** Single-quote a value for `terminal.sendText`, which evaluates a shell line.
+ *  `'` cannot occur inside single quotes, so `\` `$` `` ` `` " need no escape. */
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
 /** The commands a menu offers, and the CLI line each one runs. Pure because the
  *  tests assert the exact command line: a typo'd flag is a bug report, not a
  *  mystery. */
@@ -281,13 +287,14 @@ function cliCommandFor(command, { file = '', url = '' } = {}) {
     default:
       break;
   }
-  if (command === 'hydra.check') return file ? `hydra check "${file}"` : 'hydra check';
-  if (command === 'hydra.format') return file ? `hydra fmt "${file}"` : 'hydra fmt';
-  if (command === 'hydra.explain') return url ? `hydra explain "${url}"` : 'hydra explain';
+  if (command === 'hydra.check') return file ? `hydra check ${shellQuote(file)}` : 'hydra check';
+  if (command === 'hydra.format') return file ? `hydra fmt ${shellQuote(file)}` : 'hydra fmt';
+  if (command === 'hydra.explain') return url ? `hydra explain ${shellQuote(url)}` : 'hydra explain';
   return null;
 }
 
 module.exports = {
+  shellQuote,
   binaryName,
   resolveCompiler,
   compilerInvocation,

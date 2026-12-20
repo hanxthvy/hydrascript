@@ -125,37 +125,6 @@ pub(super) fn scan(dir: &Path) -> RepoStats {
     stats
 }
 
-// ---------------------------------------------------------------------------
-// `hydra init`
-// ---------------------------------------------------------------------------
-
-pub(super) const HYDRACONFIG_TEMPLATE: &str = r#"{
-  "$schema": "https://raw.githubusercontent.com/hanxthvy/hydrascript/main/schema.json",
-  "name": "__NAME__",
-  "version": "0.1.0",
-  "root": "./src",
-  "outputDir": "./dist",
-  "base": "/",
-  "entries": {
-    "app": "./src/main.hyx"
-  },
-  "server": {
-    "port": 5173,
-    "host": "127.0.0.1"
-  },
-  "compiler": {
-    "target": "react-19",
-    "strict": true
-  },
-  "rendering": {
-    "ssg": true
-  },
-  "styling": {
-    "tailwind": true
-  }
-}
-"#;
-
 /// Runtime dependencies are React and nothing else: the compiler and its
 /// bundler are a devDependency, so a production install carries no toolchain.
 /// The bundler deps are pinned to the versions the runner's APIs expect —
@@ -634,6 +603,22 @@ export component Badge(label: str):
         );
         let config = fs::read_to_string(target.join("hydraconfig.json")).unwrap();
         assert!(config.contains("\"name\": \"existing\""));
+    }
+
+    #[test]
+    pub(super) fn init_dry_run_writes_nothing() {
+        let tree = TempTree::new("init-dry");
+        let target = tree.root.join("dryapp");
+        let target_str = target.to_string_lossy().to_string();
+        assert_eq!(
+            init(&[
+                target_str.clone(),
+                "--dry-run".to_string(),
+                "--yes".to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(!target.exists(), "dry-run must not create the directory or files");
     }
 
     #[test]

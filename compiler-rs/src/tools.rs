@@ -454,7 +454,10 @@ pub fn remove(args: &[String]) -> ExitCode {
 
     let remove_error = run_manager(&root, manager.binary(), &manager.remove_args(&packages)).err();
 
-    if manifest_path.is_file() {
+    // Only prune the manifest when the manager actually succeeded: a failed
+    // npm/pnpm call must not leave `package.json` claiming a package is gone
+    // while it is still installed.
+    if remove_error.is_none() && manifest_path.is_file() {
         let mut manifest = match load_manifest(&manifest_path) {
             Ok(m) => m,
             Err(e) => {
@@ -690,7 +693,7 @@ pub fn clean(args: &[String]) -> ExitCode {
     //
     // Two rules. A target named like source is never removed, and an output
     // directory outside the conventional names needs an explicit `--yes`.
-    const NEVER_DELETE: [&str; 8] = [
+    const NEVER_DELETE: [&str; 7] = [
         "src",
         "pages",
         "components",
@@ -698,7 +701,6 @@ pub fn clean(args: &[String]) -> ExitCode {
         "public",
         ".git",
         ".github",
-        "node_modules",
     ];
     let configured_out = root.join(output_dir_name(&root));
     let conventional = matches!(
@@ -724,7 +726,12 @@ pub fn clean(args: &[String]) -> ExitCode {
             continue;
         }
         if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-            if NEVER_DELETE.contains(&name) {
+            // `node_modules` is source to ignore, not tracked source: only an
+            // explicit `--all` may remove it. The other names stay protected
+            // even then.
+            let protected = NEVER_DELETE.contains(&name)
+                || (name == "node_modules" && !all);
+            if protected {
                 eprintln!(
                     "hydra: refusing to remove {} — it holds tracked source, not build output",
                     target.display()
@@ -1172,21 +1179,7 @@ impl Json {
     }
 }
 
-fn write_json_string(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-}
+use crate::scaffold::write_json_string;
 
 struct JsonParser {
     chars: Vec<char>,

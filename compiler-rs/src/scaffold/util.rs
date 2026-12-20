@@ -31,21 +31,33 @@ pub(super) fn version_of(program: &str) -> Option<String> {
     }
 }
 
-/// Minimal JSON string escaping — enough for names that come from directory names.
-pub(super) fn json_escape(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
+/// Append `s` as a JSON string literal, quotes included.
+///
+/// One escaper for the whole crate: `cli`, `tools`, `main` and the scaffold all
+/// wrote this loop four times, so an escape fix in one place was a bug in three.
+pub fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
     for c in s.chars() {
         match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            other => o.push(other),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            other => out.push(other),
         }
     }
-    o
+    out.push('"');
+}
+
+/// Escaped text for a JSON string, quotes NOT included (callers add their own).
+pub(super) fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    write_json_string(s, &mut out);
+    out.drain(..1);
+    out.pop();
+    out
 }
 
 // ---------------------------------------------------------------------------

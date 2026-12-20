@@ -263,16 +263,7 @@ pub fn run(args: &[String]) -> ExitCode {
 /// `HYDRA_RUNNER` points at it; without that the binary looks beside itself,
 /// which is how the npm package ships (bin/hydra + packages/cli/runner.mjs).
 pub fn forward_to_runner(args: &[String]) -> ExitCode {
-    let runner = std::env::var("HYDRA_RUNNER")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| {
-            let exe = std::env::current_exe().ok()?;
-            let root = exe.parent()?.parent()?;
-            let candidate = root.join("packages").join("cli").join("runner.mjs");
-            candidate.exists().then_some(candidate)
-        });
-    let Some(runner) = runner else {
+    let Some(runner) = find_runner() else {
         eprintln!(
             "hydra: cannot find the Node runner (packages/cli/runner.mjs). \
              Set HYDRA_RUNNER to its path."
@@ -677,11 +668,21 @@ pub fn watch(args: &[String]) -> ExitCode {
     }
 }
 
+/// Interactive line-by-line evaluator.
+///
+/// Each line is compiled and run in a fresh `node` process, so it is
+/// single-expression eval: state does not carry from one line to the next.
+/// Keeping a persistent child would need a module-scope context and rewriting
+/// declarations; until then the banner says what actually happens.
 pub fn repl() -> ExitCode {
     use std::io::{self, BufRead, Write};
 
-    println!("\x1b[36m🐉 HydraScript 0.1.0 REPL\x1b[0m");
-    println!("Type HydraScript expressions or statements. Type 'exit' to quit.\n");
+    println!(
+        "\x1b[36m🐉 HydraScript {} REPL\x1b[0m",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("Evaluates one expression or statement per line in a fresh process;");
+    println!("state does not carry between lines. Type 'exit' to quit.\n");
 
     let stdin = io::stdin();
     let mut handle = stdin.lock();
@@ -836,40 +837,36 @@ fn check_source_text(src: &str, name: &str, as_json: bool, strict: bool) -> Exit
 fn diagnostic_json(e: &crate::CompileError, file: &str, severity: &str) -> String {
     format!(
         "{{\"file\":{},\"line\":{},\"col\":{},\"severity\":{},\"message\":{}}}",
-        escape_json(file),
+        json_string(file),
         e.line,
         e.col,
-        escape_json(severity),
-        escape_json(&e.msg)
+        json_string(severity),
+        json_string(&e.msg)
     )
 }
 
 fn warning_json(w: &crate::Warning, file: &str) -> String {
     format!(
         "{{\"file\":{},\"line\":{},\"col\":{},\"severity\":\"warning\",\"message\":{}}}",
-        escape_json(file),
+        json_string(file),
         w.line,
         w.col,
-        escape_json(&w.message)
+        json_string(&w.message)
+    )
+}
+
+fn read_error_json(file: &str, message: &str) -> String {
+    format!(
+        "{{\"file\":{},\"line\":0,\"col\":0,\"severity\":\"error\",\"message\":{}}}",
+        json_string(file),
+        json_string(message)
     )
 }
 
 /// A JSON string literal, escapes included.
-fn escape_json(s: &str) -> String {
+fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    crate::scaffold::write_json_string(s, &mut out);
     out
 }
 
@@ -920,8 +917,18 @@ fn check(args: &[String]) -> ExitCode {
     let mut errors = 0usize;
     let mut warnings = 0usize;
     for path in &paths {
-        let Ok(src) = fs::read_to_string(path) else {
-            continue;
+        let src = match fs::read_to_string(path) {
+            Ok(src) => src,
+            Err(e) => {
+                let msg = format!("cannot read {}: {}", path.display(), e);
+                if as_json {
+                    println!("{}", read_error_json(&path.to_string_lossy(), &msg));
+                } else {
+                    eprintln!("hydra: {}", msg);
+                }
+                errors += 1;
+                continue;
+            }
         };
         let name = path
             .file_name()
@@ -1010,7 +1017,10 @@ fn check(args: &[String]) -> ExitCode {
 ///
 /// The file is written as `<source>.d.ts` — that is, `Widget.hyx.d.ts`. That
 /// exact name is what TypeScript looks for next to `Widget.hyx`; a sibling
-/// `Widget.d.ts` would be ignored.
+/// `Widget.d.ts` would be ignored. Verified against tsc 5.6.3 with
+/// `moduleResolution: bundler` and `node`: it resolves `./Widget.hyx` to
+/// `Widget.hyx.d.ts` without `allowArbitraryExtensions`, and a wrong prop is
+/// still a TS2322 error.
 ///
 /// A module with no exports produces no file, so a hand-written declaration is
 /// never overwritten with an empty one.
@@ -1227,6 +1237,23 @@ mod path_tests {
                 "{input} kept a parent segment: {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn check_reports_a_missing_file_as_an_error() {
+        let missing = std::env::temp_dir().join("hydra-no-such-file-21be0e3c.hyx");
+        let _ = std::fs::remove_file(&missing);
+        let code = crate::cli::run(&[
+            "check".to_string(),
+            missing.to_string_lossy().to_string(),
+        ]);
+        assert_ne!(code, std::process::ExitCode::SUCCESS);
+        let code = crate::cli::run(&[
+            "check".to_string(),
+            "--json".to_string(),
+            missing.to_string_lossy().to_string(),
+        ]);
+        assert_ne!(code, std::process::ExitCode::SUCCESS);
     }
 
     #[test]
