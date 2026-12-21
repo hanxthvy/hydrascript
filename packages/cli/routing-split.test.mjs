@@ -108,6 +108,37 @@ test('four pages produce four route chunks, not one bundle', async () => {
     !/h1[^]{0,40}"Home"/.test(entrySource),
     'the entry bundle contains a page body — route splitting regressed',
   );
+
+  // Every page preloads the shared chunk (imported by the entry) and its OWN
+  // route chunk, so the browser can fetch both while the entry downloads. The
+  // entry itself is the script tag, not something to preload.
+  const preloadsOf = (file) =>
+    [...fs.readFileSync(file, 'utf8').matchAll(/rel="modulepreload"[^>]*href="([^"]+)"/g)].map(
+      (m) => m[1],
+    );
+  const homePreloads = preloadsOf(path.join(dir, 'dist', 'Home', 'index.html'));
+  const aboutPreloads = preloadsOf(path.join(dir, 'dist', 'About', 'index.html'));
+  // Whatever the entry imports statically is shared by every page and must be
+  // preloaded, or the browser waits for the entry to discover it.
+  const entryShared = [...entrySource.matchAll(/from"[^"]*?\/(chunks\/[^"]+)"/g)].map((m) => m[1]);
+  assert.ok(entryShared.length >= 1, `entry has no shared chunk import: ${entrySource.slice(0, 120)}`);
+  assert.ok(
+    entryShared.every((f) => homePreloads.some((u) => u.endsWith(`/${f}`))),
+    `shared chunk not preloaded on /: ${homePreloads} vs ${entryShared}`,
+  );
+  // `Home` is the `/` route; its own chunk is named after the page.
+  const homeOwn = homePreloads.find((u) => u.includes('/Home-'));
+  const aboutOwn = aboutPreloads.find((u) => u.includes('/About-'));
+  assert.ok(homeOwn, `Home's own chunk not preloaded on /: ${homePreloads}`);
+  assert.ok(aboutOwn, `About's own chunk not preloaded on /About: ${aboutPreloads}`);
+  assert.ok(
+    !homePreloads.some((u) => u.includes('/About-')),
+    `Home preloaded the About chunk: ${homePreloads}`,
+  );
+  assert.ok(
+    !aboutPreloads.some((u) => u.includes('/Home-')),
+    `About preloaded the Home chunk: ${aboutPreloads}`,
+  );
 });
 
 test('a dynamic route builds, and SSG leaves it a shell', async () => {

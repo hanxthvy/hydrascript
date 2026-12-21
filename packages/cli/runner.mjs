@@ -2017,7 +2017,7 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
   const clientBuildOptions = {
     entryPoints: [entryPoint],
     // Metafile keys then come back relative to the project, which is what
-    // `dist/.hydra-build.json` should contain and what the emitted entry name
+    // `.hydra/metafile.json` should contain and what the emitted entry name
     // is read from below.
     absWorkingDir: cwd,
     bundle: true,
@@ -2170,13 +2170,21 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
 
   const metafile = clientResult.metafile;
 
-  // 4. Build metadata for `hydra analyze`.
+  // 4. Build metadata for `hydra analyze` and `hydra explain`.
+  //
+  // Stored under `.hydra/`, NOT inside `dist/`. This file lists every module in
+  // the bundle, its byte count and its imports — everything a visitor would
+  // need to plan against the build — so it is private build state, and `dist/`
+  // is what gets uploaded to a host. Keeping it out of `dist` means a misconfigured
+  // static host cannot serve it, and `hydra analyze` no longer depends on a
+  // dotfile guard to stay quiet.
   //
   // Written only here, immediately after a build that returned, so a failed
   // client build can never leave behind a metafile describing output that is
   // not on disk. The contents are esbuild's metafile verbatim - {inputs,
   // outputs} and nothing else - because `hydra analyze` parses it as such.
-  fs.writeFileSync(path.join(outDir, '.hydra-build.json'), JSON.stringify(metafile));
+  fs.mkdirSync(path.join(cwd, '.hydra'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, '.hydra', 'metafile.json'), JSON.stringify(metafile));
 
   // The one output that is an entry point: its name carries a hash, so
   // index.html can only be pointed at it after the fact.
@@ -2204,6 +2212,47 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
     throw new Error('[hydra] The client build produced no JavaScript entry chunk');
   }
   const entryUrl = outputUrl(cwd, outDir, base, entryOutKey);
+
+  // 4a. `<link rel="modulepreload">` for what the entry must fetch before it
+  // can run.
+  //
+  // The entry imports the shared chunk (React, the runtime, every layout) and
+  // then, on a split build, `Router` dynamically imports the route's own
+  // chunk. Without a preload the browser only learns about the shared chunk
+  // after downloading and parsing the entry: two serial round trips before a
+  // single line of the page executes. Both URLs are known here, at build time,
+  // and a preload starts them in parallel with the entry.
+  //
+  // A route chunk is preloaded per PAGE, not globally: preloading every route's
+  // chunk on every page would download the whole site for one visit.
+  const entryImports = (metafile.outputs[entryOutKey].imports || [])
+    .filter((i) => i.kind === 'import-statement')
+    .map((i) => outputUrl(cwd, outDir, base, i.path));
+  const chunkUrlByFile = new Map();
+  for (const [key, out] of Object.entries(metafile.outputs)) {
+    if (!key.endsWith('.js') || key === entryOutKey || !out.entryPoint) continue;
+    const rel = path.relative(cwd, path.resolve(cwd, out.entryPoint)).split(path.sep).join('/');
+    chunkUrlByFile.set(rel, outputUrl(cwd, outDir, base, key));
+  }
+  const modulepreloads = (urls) => {
+    const seen = [...new Set(urls.filter(Boolean))];
+    if (seen.length === 0) return '';
+    return seen.map((u) => `<link rel="modulepreload" crossorigin href="${u}">`).join('\n    ');
+  };
+  /** Head tags for one page: the shared chunk plus (when it has one) its route chunk. */
+  const preloadTagsFor = (routeFile) => {
+    const rel = routeFile
+      ? path.relative(cwd, path.join(pagesDir, String(routeFile))).split(path.sep).join('/')
+      : null;
+    return modulepreloads([...entryImports, rel ? chunkUrlByFile.get(rel) : null]);
+  };
+  const injectIntoHead = (html, tags) =>
+    !tags || html.includes('rel="modulepreload"')
+      ? html
+      : html.includes('</head>')
+        ? html.replace('</head>', () => `  ${tags}\n  </head>`)
+        : html;
+  const indexRouteFile = routesTable?.routes.find((r) => r.pattern === '/')?.file || null;
   if (chunkCandidates.length > 1) {
     const others = chunkCandidates.filter((k) => k !== entryOutKey);
     console.warn(
@@ -2386,6 +2435,9 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
     if (cssUrl && !/assets\/index-[^"']*\.css/.test(html)) {
       html = html.replace('</head>', `  <link rel="stylesheet" crossorigin href="${cssUrl}">\n  </head>`);
     }
+    // The root page's own chunk is preloaded here; a pre-render that overwrites
+    // this file re-injects the same tags from the same map.
+    html = injectIntoHead(html, preloadTagsFor(indexRouteFile));
     fs.writeFileSync(htmlOutPath, html, 'utf8');
   }
 
@@ -2544,7 +2596,7 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
           const m = /<link[^>]*href=["']([^"']*assets\/index-[^"']+\.css)["'][^>]*>/i.exec(built);
           return m ? m[0] : '';
         })();
-        const withBundle = (html) => {
+        const withBundle = (html, pageFile = null) => {
           if (!entryTag && !cssTag) return html;
           // The source template points at `src/main.hyx`; swap in the real bundle.
           const src = path.relative(cwd, entryPoint).split(path.sep).join('/');
@@ -2567,7 +2619,7 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
               ? out.replace('</head>', `  ${cssTag}\n  </head>`)
               : out;
           }
-          return out;
+          return injectIntoHead(out, preloadTagsFor(pageFile));
         };
         const inject = (html, rendered) =>
           html.replace(/<div\s+id=["']root["']\s*>\s*<\/div>/i, `<div id="root">${rendered}</div>`);
@@ -2728,7 +2780,7 @@ export async function runBuild(cwd = process.cwd(), opts = {}) {
               }
               const html = applyMeta(
                 injectData(
-                  withBundle(inject(sourceHtml, rendered)),
+                  withBundle(inject(sourceHtml, rendered), route.file),
                   dataTag(route.pattern, route.pattern, out && out.data),
                 ),
                 routeMeta,
@@ -4304,11 +4356,10 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
       return;
     }
 
-    // Any dotfile is private: `.hydra-build.json` is the esbuild metafile, which
-    // lists every module in the graph, its size and its dependencies. It is in
-    // `dist/` because `hydra analyze` reads it there, and it must not be on the
-    // public internet — a build artifact that describes the build is free
-    // reconnaissance, and it is never something a visitor asked for.
+    // Any dotfile is private. A build artifact that describes the build (a map
+    // of every module and its size) is free reconnaissance, and a dotfile is
+    // never something a visitor asked for. The metafile itself now lives in
+    // `.hydra/`, outside `dist/`, so this guard covers the rest.
     //
     // Diperiksa per SEGMEN, bukan hanya nama berkas terakhir. `path.basename`
     // untuk `/.private/config.json` menghasilkan `config.json` -- tidak diawali
@@ -4353,7 +4404,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     if (servedPath !== null) filePath = servedPath;
 
     // The dotfile guard runs on the RESOLVED path, after the containment check.
-    // Before, `dist/link -> .hydra-build.json` passed: the URL segment was
+    // Before, `dist/link -> .env` passed: the URL segment was
     // clean and the target only became visible after `realpath`.
     //
     // Diperiksa per SEGMEN, bukan hanya nama berkas terakhir. `path.basename`
@@ -5396,7 +5447,7 @@ export async function runExplain(cwd = process.cwd(), opts = {}) {
   // the number people actually want, and they only exist after a build.
   let meta = null;
   try {
-    meta = JSON.parse(fs.readFileSync(path.join(cwd, config.outputDir || './dist', '.hydra-build.json'), 'utf8'));
+    meta = JSON.parse(fs.readFileSync(path.join(cwd, '.hydra', 'metafile.json'), 'utf8'));
   } catch {
     meta = null;
   }

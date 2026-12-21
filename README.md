@@ -481,10 +481,6 @@ A single optional `hydraconfig.json` in the project root:
     "layers": { "ui": "./src/pages", "data": "./src/db" },
     "rules": ["ui -/-> data"]
   },
-  "compiler": {
-    "target": "react-18",
-    "strict": true
-  },
   "rendering": { "ssg": true },
   "tailwind": {
     "theme": {

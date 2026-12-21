@@ -123,7 +123,7 @@ function headerBag(event: any): any[] {
  *
  * `seconds = 0` means "do not cache" and is the default for every page.
  */
-export function revalidate(event: any, seconds: number, tags: string[] = []): void {
+export function revalidate(event: any, seconds: number): void {
   if (!event || typeof event !== 'object') {
     throw new Error('hydra/server: revalidate() needs the event argument')
   }
@@ -138,7 +138,6 @@ export function revalidate(event: any, seconds: number, tags: string[] = []): vo
   const n = Math.min(REVALIDATE_MAX_SECONDS, Math.max(0, raw))
   if (!box || typeof box !== 'object') return
   box.seconds = n
-  box.tags = Array.isArray(tags) ? tags.map(String) : []
 }
 
 /** RFC 7230 `token`: a header name, and nothing that could end the line early. */

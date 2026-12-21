@@ -418,8 +418,13 @@ impl Emitter {
                 }
             }
             Kind::For { target, iter, body } => {
+                // `for x in y:` iterates a LIST's elements and a DICT's keys,
+                // and only the runtime can tell which it has. `for (const x of {})
+                // threw "not iterable" on the documented way to walk a dict;
+                // `iter_list` keeps the array path a pass-through.
                 let it = self.js(iter)?;
-                self.w(&format!("for (const {} of {}) {{", target, it));
+                self.used_helpers.borrow_mut().insert("iter_list".into());
+                self.w(&format!("for (const {} of iter_list({})) {{", target, it));
                 self.depth += 1;
                 for stmt in body {
                     self.stmt(stmt)?;

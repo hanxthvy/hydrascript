@@ -445,7 +445,9 @@ impl JsEmitter {
                 iter,
                 cond,
             } => {
-                let it = self.js(iter)?;
+                // Dict keys vs list elements: see the TSX emitter's arm.
+                let it = format!("iter_list({})", self.js(iter)?);
+                self.used_helpers.borrow_mut().insert("iter_list".into());
                 let exp = self.js(expr)?;
                 let mut res = it;
                 if let Some(c) = cond {

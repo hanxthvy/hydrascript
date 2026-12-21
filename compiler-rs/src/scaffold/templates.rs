@@ -174,14 +174,19 @@ export async def loader(event):
 "#;
 
 /// A `_404.hyx` so a wrong URL says so, instead of rendering nothing.
+///
+/// Self-contained on purpose: this file ships with the blog template too, which
+/// has no `components/` folder, and it imported one anyway — so `hydra init
+/// --template=blog` produced a project that failed to build with "Could not
+/// resolve ../components/Card.hyx" while `hydra check` called it clean.
 pub(super) const NOTFOUND_HYX_TEMPLATE: &str = r#"# [xihanzu-NR]
-from "../components/Card.hyx" import Card
-
 component NotFound(path: str = "/"):
-    div(className="space-y-6"):
-        Card(title="404", subtitle="No route matched"):
-            p(className="text-sm text-slate-600"):
-                f"{path} is not a page. Add src/pages for it, or go back."
+    div(className="mx-auto max-w-xl space-y-3 p-8"):
+        p(className="text-sm font-semibold uppercase tracking-wide text-indigo-600"): "404"
+        h1(className="text-2xl font-bold tracking-tight"): "No route matched"
+        p(className="text-sm text-slate-600"):
+            f"{path} is not a page. Add a file for it under src/pages, or go back."
+        a(className="text-sm font-medium text-indigo-600 hover:text-indigo-700", href="/"): "Home"
 "#;
 
 /// CSS needs the `/* */` watermark form. The `#` form used for the Pythonic
@@ -680,6 +685,10 @@ pub(super) fn render_config(name: &str, opts: &InitOptions) -> String {
         ""
     };
 
+    // No `"compiler"` block. Both of its keys are documented as accepted and
+    // NOT USED (`schema.json`: the runner always targets react-18, and no
+    // compile-time semantic checks exist), so writing them into every new
+    // project promised a setting that changes nothing.
     format!(
         r#"{{
   "$schema": "https://raw.githubusercontent.com/hanxthvy/hydrascript/main/schema.json",
@@ -694,10 +703,6 @@ pub(super) fn render_config(name: &str, opts: &InitOptions) -> String {
   "server": {{
     "port": 5173,
     "host": "127.0.0.1"
-  }},
-  "compiler": {{
-    "target": "react-19",
-    "strict": true
   }},
   "rendering": {rendering}{styling}{types}{entries}
 }}

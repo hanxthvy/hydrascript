@@ -668,6 +668,26 @@ export const dict_values = (d: any): any[] =>
 export const dict_items = (d: any): any[] =>
   d instanceof Map ? Array.from(d.entries()) : Object.entries(d ?? {})
 
+/**
+ * What `for x in y:` and a comprehension iterate over, with Python's meaning.
+ *
+ * A loop cannot know statically whether the value is a list or a dict, and the
+ * two do different things in Python: a list yields its ELEMENTS, a dict yields
+ * its KEYS. Emitting a bare `for (const k of d)` threw "d is not iterable" and
+ * `.map` threw "d.map is not a function", so `for slug in POSTS:` — the
+ * documented way to walk a dict — failed at run time with a message about JS.
+ *
+ * An array is returned as-is (no copy, so the common case costs a call), a
+ * string/Map/Set becomes an array (what `.map` needs), and a plain object
+ * yields its keys.
+ */
+export const iter_list = (x: unknown): unknown[] => {
+  if (Array.isArray(x)) return x
+  if (typeof x === 'string') return Array.from(x)
+  if (x instanceof Map || x instanceof Set) return Array.from(x as Iterable<unknown>)
+  return Object.keys((x ?? {}) as object)
+}
+
 /** `xs.extend(ys)` — in place, like Python's list.extend. */
 export const list_extend = <T,>(xs: T[], ys: Iterable<T>): T[] => {
   xs.push(...ys)

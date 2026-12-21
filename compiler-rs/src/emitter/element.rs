@@ -72,7 +72,8 @@ impl Emitter {
                         t.to_string()
                     }
                 };
-                Ok(format!("{{{it}.map(({param}) => ({b}))}}"))
+                self.used_helpers.borrow_mut().insert("iter_list".into());
+                Ok(format!("{{iter_list({it}).map(({param}) => ({b}))}}"))
             }
             Kind::Match { subject, cases } => {
                 let s_val = self.js(subject)?;

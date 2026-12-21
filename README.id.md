@@ -442,10 +442,6 @@ Satu `hydraconfig.json` opsional di akar proyek:
     "host": "127.0.0.1",
     "proxy": { "/api": "http://127.0.0.1:8000" }
   },
-  "compiler": {
-    "target": "react-18",
-    "strict": true
-  },
   "rendering": { "ssg": true },
   "styling": { "tailwind": true },
   "tailwind": {

@@ -279,7 +279,10 @@ impl Emitter {
                 iter,
                 cond,
             } => {
-                let it = self.js(iter)?;
+                // `[f(slug) for slug in POSTS]` must walk a dict's keys, and
+                // `.map` on an object threw "POSTS.map is not a function".
+                let it = format!("iter_list({})", self.js(iter)?);
+                self.used_helpers.borrow_mut().insert("iter_list".into());
                 let exp = self.js(expr)?;
                 let mut res = it;
                 if let Some(c) = cond {

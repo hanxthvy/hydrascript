@@ -203,20 +203,20 @@ use super::element::node_uses_slot;
     #[test]
     fn comprehension_map_form() {
         let out = emit_tsx("component A():\n    ys = [x * 2 for x in xs]\n");
-        has_all(&out, &["xs.map((x) => (x * 2))"]);
+        has_all(&out, &["iter_list(xs).map((x) => (x * 2))"]);
     }
 
     #[test]
     fn comprehension_filter_only_form_avoids_redundant_map() {
         let out = emit_tsx("component A():\n    ys = [x for x in xs if x > 1]\n");
-        has_all(&out, &["xs.filter((x) => (x > 1))"]);
+        has_all(&out, &["iter_list(xs).filter((x) => (x > 1))"]);
         lacks(&out, ".map");
     }
 
     #[test]
     fn comprehension_filter_and_map_form() {
         let out = emit_tsx("component A():\n    ys = [x * 2 for x in xs if x > 1]\n");
-        has_all(&out, &["xs.filter((x) => (x > 1)).map((x) => (x * 2))"]);
+        has_all(&out, &["iter_list(xs).filter((x) => (x > 1)).map((x) => (x * 2))"]);
     }
 
     // ------------------------------------------------------------------ f-string
@@ -312,7 +312,7 @@ use super::element::node_uses_slot;
         let out = emit_tsx(
             "component A():\n    ul:\n        for it in items:\n            li(key=it): it\n",
         );
-        has_all(&out, &["items.map((it) => (", "<li key={it}>"]);
+        has_all(&out, &["iter_list(items).map((it) => (", "<li key={it}>"]);
     }
 
     #[test]
@@ -412,7 +412,7 @@ use super::element::node_uses_slot;
     fn statement_level_if_and_for_emit_native_blocks() {
         let out =
             emit_tsx("component A():\n    if a:\n        go()\n    for x in xs:\n        run(x)\n");
-        has_all(&out, &["if (truthy(a)) {", "for (const x of xs) {"]);
+        has_all(&out, &["if (truthy(a)) {", "for (const x of iter_list(xs)) {"]);
     }
 
     #[test]

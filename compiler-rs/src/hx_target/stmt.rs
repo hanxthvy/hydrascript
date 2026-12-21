@@ -276,8 +276,10 @@ impl JsEmitter {
                 }
             }
             Kind::For { target, iter, body } => {
+                // Dict keys vs list elements: see the TSX emitter's arm.
                 let it = self.js(iter)?;
-                self.w(&format!("for (const {} of {}) {{", target, it));
+                self.used_helpers.borrow_mut().insert("iter_list".into());
+                self.w(&format!("for (const {} of iter_list({})) {{", target, it));
                 self.depth += 1;
                 for stmt in body {
                     self.stmt(stmt)?;

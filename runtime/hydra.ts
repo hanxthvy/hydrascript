@@ -417,7 +417,25 @@ export function mount(component: any, element: HTMLElement | null) {
 /** The current path, without a query string or hash. */
 function location_path(): string {
   if (typeof window === 'undefined') return '/'
-  return window.location.pathname || '/'
+  return normalize_path(window.location.pathname || '/')
+}
+
+/**
+ * One URL spelling for the string a page matches against.
+ *
+ * A pre-render writes the PATTERN (`/about`) as its url while the browser
+ * reports whatever the address bar says (`/about/`). Comparing those raw made
+ * `use_path()` answer `/about/` on the client and `/about` on the server, so a
+ * nav item rendered `<span>` in the HTML and `<button>` after hydration: React
+ * #418/#423 on every pre-rendered route, and the runtime gate failed on the
+ * stock scaffold. Only the trailing slash is normalised — two URLs that differ
+ * otherwise are different pages, which is what stops `/blog/a`'s data landing
+ * on `/blog/b`.
+ */
+function normalize_path(p: string): string {
+  let v = String(p ?? '/').split('#')[0].split('?')[0]
+  if (v.length > 1 && v.endsWith('/')) v = v.replace(/\/+$/, '')
+  return v || '/'
 }
 
 /**
@@ -435,10 +453,12 @@ export function use_path(): string {
     // The seed's `path` is the route PATTERN, so `url` is split here to keep a
     // render on `/blog?page=2` from looking like a different route.
     const seed = currentSeed()
-    if (seed && seed.url) return seed.url.split('#')[0].split('?')[0]
-    if (seed && seed.path) return seed.path
+    if (seed && seed.url) return normalize_path(seed.url)
+    if (seed && seed.path) return normalize_path(seed.path)
     if (typeof window === 'undefined') return '/'
-    return (window.location.pathname !== '/' ? window.location.pathname : window.location.hash) || '/'
+    return normalize_path(
+      (window.location.pathname !== '/' ? window.location.pathname : window.location.hash) || '/',
+    )
   }
   const [path, setPath] = useState<string>(getPath)
 
@@ -1139,12 +1159,7 @@ export function navigate_to(
  * `/blog/b`.
  */
 function same_path(a: string, b: string): boolean {
-  const norm = (s: string) => {
-    let v = String(s ?? '/').split('#')[0].split('?')[0]
-    if (v.length > 1 && v.endsWith('/')) v = v.replace(/\/+$/, '')
-    return v || '/'
-  }
-  return norm(a) === norm(b)
+  return normalize_path(a) === normalize_path(b)
 }
 
 /** Read the inlined payload, if there is one. */

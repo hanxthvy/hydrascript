@@ -234,13 +234,13 @@ fn test_expr_python_builtins() {
 #[test]
 fn test_list_comprehension_map_form() {
     let out = comp("component A():\n    ys = [x * 2 for x in xs]\n");
-    assert_contains(&out, &["const ys = xs.map((x) => (x * 2));"]);
+    assert_contains(&out, &["const ys = iter_list(xs).map((x) => (x * 2));"]);
 }
 
 #[test]
 fn test_list_comprehension_filter_only_form() {
     let out = comp("component A():\n    ys = [x for x in xs if x > 1]\n");
-    assert_contains(&out, &["const ys = xs.filter((x) => (x > 1));"]);
+    assert_contains(&out, &["const ys = iter_list(xs).filter((x) => (x > 1));"]);
     assert_not_contains(&out, &[".map"]);
 }
 
@@ -249,7 +249,7 @@ fn test_list_comprehension_filter_and_map_form() {
     let out = comp("component A():\n    ys = [x * 2 for x in xs if x > 1]\n");
     assert_contains(
         &out,
-        &["const ys = xs.filter((x) => (x > 1)).map((x) => (x * 2));"],
+        &["const ys = iter_list(xs).filter((x) => (x > 1)).map((x) => (x * 2));"],
     );
 }
 
@@ -324,7 +324,7 @@ fn test_tree_for_to_map() {
     );
     assert_contains(
         &out,
-        &["{items.map((item) => (<li key={item}>{item}</li>))}"],
+        &["{iter_list(items).map((item) => (<li key={item}>{item}</li>))}"],
     );
 }
 
@@ -334,7 +334,7 @@ fn test_tree_for_multiple_children_fragment() {
     assert_contains(
         &out,
         &[
-            "{xs.map((x) => (<>",
+            "{iter_list(xs).map((x) => (<>",
             "<span>a</span>",
             "<span>b</span>",
             "</>))}",
@@ -415,7 +415,7 @@ fn test_stmt_level_if_and_for() {
     let out = comp(src);
     assert_contains(
         &out,
-        &["if (truthy(a)) {", "go();", "for (const x of xs) {", "run(x);"],
+        &["if (truthy(a)) {", "go();", "for (const x of iter_list(xs)) {", "run(x);"],
     );
 }
 
@@ -608,7 +608,11 @@ fn test_edge_case_list_comprehension_inside_tree() {
     let out = comp(src);
     assert_contains(
         &out,
-        &["<ul>{xs.map((i) => (i * 2)).map((x) => (<li>{x}</li>))}</ul>"],
+        &[
+            "<ul>",
+            "{iter_list(iter_list(xs).map((i) => (i * 2))).map((x) => (<li>{x}</li>))}",
+            "</ul>",
+        ],
     );
 }
 
@@ -1140,7 +1144,7 @@ fn test_react_capabilities_svg_namespaced_spread_aria() {
 fn test_feature_comprehension_tuple_target() {
     let src = "component A():\n    vals = [v for k, v in items]\n    div: \"ok\"\n";
     let out = comp(src);
-    assert_contains(&out, &["const vals = items.map(([k, v]) => v);"]);
+    assert_contains(&out, &["const vals = iter_list(items).map(([k, v]) => v);"]);
 }
 
 #[test]
@@ -1282,7 +1286,7 @@ fn test_feature_set_comprehension_tuple_target() {
 fn test_feature_comprehension_parenthesised_tuple_target() {
     let src = "component A():\n    x = [v for (k, v) in items]\n    div: \"ok\"\n";
     let out = comp(src);
-    assert_contains(&out, &["items.map(([k, v]) => v)"]);
+    assert_contains(&out, &["iter_list(items).map(([k, v]) => v)"]);
 }
 
 // ------------------------------------------------------------------ f-strings

@@ -111,7 +111,7 @@ All four are gitignored.
 | `/api/...` | the matching handler in `src/api`, or JSON 404 — never `index.html`. A folder is a URL segment: `/api/users/[id].hys` answers `/api/users/42` with `req.params.id === "42"`, and `[...rest].hys` gives a list |
 | `/__hydra/data?url=...` | the loader's result as JSON, used by a client navigation |
 | a missing file with an extension | 404, never the SPA shell |
-| `.hydra-build.json`, any dotfile | 404 |
+| any dotfile (e.g. `.git`, `.env`) | 404 |
 
 ## Response headers
 

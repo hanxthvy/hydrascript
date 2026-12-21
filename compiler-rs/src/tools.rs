@@ -88,7 +88,7 @@ ARGS:
              else the current directory)
 
 READS:
-  <outputDir>/.hydra-build.json — the esbuild metafile written by `hydra build`
+  .hydra/metafile.json — the esbuild metafile written by `hydra build`
 
 REPORTS:
   output bundles largest first, the biggest contributing input modules per
@@ -820,10 +820,13 @@ pub fn analyze(args: &[String]) -> ExitCode {
         .map(PathBuf::from)
         .unwrap_or_else(project_root);
 
-    // The metafile lives inside outputDir, but `dist` is what every scaffold
-    // uses, so a stale hydraconfig still finds a build that was just made.
-    let configured = base.join(output_dir_name(&base)).join(".hydra-build.json");
-    let fallback = base.join("dist").join(".hydra-build.json");
+    // Build state, not a build artifact: it lives in `.hydra/` beside the route
+    // table and the server bundle, so `dist/` (uploaded verbatim to a static
+    // host) never contains a map of every module and its size.
+    let configured = base.join(".hydra").join("metafile.json");
+    // A build made by an older version left the file in outputDir; still read
+    // it so `hydra analyze` works until the next build moves it.
+    let fallback = base.join(output_dir_name(&base)).join(".hydra-build.json");
     let metafile = if configured.is_file() {
         configured
     } else if fallback.is_file() {
@@ -1620,7 +1623,7 @@ mod tests {
         let tree = TempTree::new("analyze");
         tree.write("hydraconfig.json", r#"{"outputDir": "dist"}"#);
         tree.write(
-            "dist/.hydra-build.json",
+            ".hydra/metafile.json",
             r#"{
               "inputs": {
                 "src/main.hyx": {"bytes": 10},
