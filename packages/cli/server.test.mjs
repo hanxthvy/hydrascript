@@ -20,7 +20,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const { serveDirectory } = await import('./runner.mjs');
+const { serveDirectory, crossOriginRefused } = await import('./runner.mjs');
+const { attachSocketServer } = await import('./hmr.mjs');
 
 /** Occupy a port for the duration of `fn`, then release it. */
 async function withSquatter(port, fn) {
@@ -288,6 +289,226 @@ test('X-Forwarded-For IS honoured once the peer is declared a trusted proxy', as
     // IP lain masih punya kuota penuh.
     assert.equal((await getWithIp('/', '10.0.0.2')).status, 200);
   } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('a multi-hop X-Forwarded-For skips trusted hops and buckets by the client IP', async () => {
+  const dir = makeDir();
+  const { server, port } = await serveDirectory(dir, 5357, '127.0.0.1', {
+    version: '0.3.0',
+    rateLimit: { windowMs: 10000, max: 1 },
+    trustProxy: '127.0.0.1, 10.0.0.1',
+  });
+  const reqWith = (xff) =>
+    new Promise((resolve, reject) => {
+      const req = http.get(
+        { host: '127.0.0.1', port, path: '/', headers: { 'X-Forwarded-For': xff } },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve({ status: res.statusCode }));
+        },
+      );
+      req.on('error', reject);
+    });
+  try {
+    // Chain ends with a hop that is itself a trusted proxy; the client is the
+    // first untrusted entry scanning from the right.
+    assert.equal((await reqWith('203.0.113.5, 10.0.0.1')).status, 200);
+    assert.equal((await reqWith('203.0.113.6, 10.0.0.1')).status, 200, 'a second client must get its own bucket');
+    assert.equal((await reqWith('203.0.113.5, 10.0.0.1')).status, 429, 'the first client exceeded its budget');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('the cross-origin guard refuses non-loopback origins without an allowlist, and warns at startup', async () => {
+  const req = (origin, extra = {}) => ({ method: 'POST', headers: { origin, ...extra } });
+  // DNS rebinding makes Host agree with Origin, so Host is not consulted.
+  assert.equal(crossOriginRefused(req('http://evil.example', { host: 'evil.example' })), true);
+  assert.equal(crossOriginRefused(req('http://127.0.0.1:5173')), false);
+  assert.equal(crossOriginRefused(req('http://localhost:5173')), false);
+  assert.equal(crossOriginRefused(req('https://app.example'), { allowedOrigins: ['https://app.example'] }), false);
+
+  const messages = [];
+  const original = console.error;
+  console.error = (...args) => messages.push(args.join(' '));
+  const dir = makeDir();
+  const { server } = await serveDirectory(dir, 0, '127.0.0.1', { version: '0.3.0' });
+  console.error = original;
+  try {
+    assert.ok(messages.some((m) => m.includes('allowedOrigins')), 'missing allowlist must warn');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('proxy 502 answers use the redacted error envelope, not upstream error text', async () => {
+  const dir = makeDir();
+  const prev = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  const { server, port } = await serveDirectory(dir, 5358, '127.0.0.1', {
+    version: '0.3.0',
+    quiet: true,
+    proxy: { '/api': 'http://127.0.0.1:1' },
+  });
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const res = await get(port, '/api/x');
+    assert.equal(res.status, 502);
+    const body = JSON.parse(res.body);
+    assert.equal(body.code, 'proxy_error');
+    assert.doesNotMatch(res.body, /ECONNREFUSED|127\.0\.0\.1:1/);
+  } finally {
+    console.error = original;
+    process.env.NODE_ENV = prev;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('CORS Vary: Origin is merged with the file Vary, not replaced', async () => {
+  const dir = makeDir();
+  fs.writeFileSync(path.join(dir, 'app.css'), 'body{color:red}');
+  const { server, port } = await serveDirectory(dir, 5359, '127.0.0.1', {
+    version: '0.3.0',
+    quiet: true,
+    cors: { origins: ['https://a.example'] },
+  });
+  try {
+    const res = await new Promise((resolve, reject) => {
+      const req = http.get(
+        { host: '127.0.0.1', port, path: '/app.css', headers: { Origin: 'https://a.example', 'Accept-Encoding': 'gzip' } },
+        (r) => {
+          r.resume();
+          r.on('end', () => resolve({ status: r.statusCode, headers: r.headers }));
+        },
+      );
+      req.on('error', reject);
+    });
+    assert.equal(res.status, 200);
+    assert.match(String(res.headers.vary), /Origin/);
+    assert.match(String(res.headers.vary), /Accept-Encoding/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('OPTIONS preflight consumes the rate-limit budget', async () => {
+  const dir = makeDir();
+  const { server, port } = await serveDirectory(dir, 0, '127.0.0.1', {
+    quiet: true,
+    cors: true,
+    rateLimit: { windowMs: 10000, max: 1 },
+  });
+  const options = () =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: '127.0.0.1', port, method: 'OPTIONS', path: '/', headers: { Origin: 'https://a.example' } },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+  try {
+    assert.equal(await options(), 204);
+    assert.equal(await options(), 429);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('SSR page cache is keyed by the raw URL and never serves Authorization requests a cached page', async () => {
+  const dir = makeDir();
+  const ssr = {
+    available: true,
+    match: () => null,
+    renderPageStream: null,
+    async renderNotFound() {
+      return null;
+    },
+    async renderPage(rawUrl, { request }) {
+      request.cache = { seconds: 60, tags: [] };
+      const auth = request.headers?.authorization || 'anon';
+      return { intent: null, document: `<html><body>${auth}:${rawUrl}</body></html>` };
+    },
+  };
+  const { server, port } = await serveDirectory(dir, 0, '127.0.0.1', { quiet: true, ssr });
+  const fetchPage = (urlPath, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = http.get(
+        { host: '127.0.0.1', port, path: urlPath, headers: { Accept: 'text/html', ...headers } },
+        (res) => {
+          let body = '';
+          res.on('data', (c) => (body += c));
+          res.on('end', () => resolve({ status: res.statusCode, body }));
+        },
+      );
+      req.on('error', reject);
+    });
+  try {
+    // `/a%3Fb` and `/a?b` are different URLs to the renderer and must not share
+    // a cache entry.
+    const encoded = await fetchPage('/a%3Fb');
+    assert.match(encoded.body, /anon:\/a%3Fb/);
+    const plain = await fetchPage('/a?b');
+    assert.match(plain.body, /anon:\/a\?b/, 'a decoded-path key collapsed two URLs');
+
+    // A cached anonymous page must not be served to an Authorization request.
+    const authed = await fetchPage('/a%3Fb', { Authorization: 'Bearer alice' });
+    assert.match(authed.body, /Bearer alice:\/a%3Fb/);
+    // A bare cached page still hits the cache.
+    const hit = await fetchPage('/a%3Fb');
+    assert.match(hit.body, /anon:\/a%3Fb/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('HMR upgrade refuses Sec-Fetch-Site cross-site and non-loopback origins', async () => {
+  const net = await import('node:net');
+  const dir = makeDir();
+  const { server, port } = await serveDirectory(dir, 0, '127.0.0.1', { quiet: true });
+  const hmr = attachSocketServer(server);
+  const upgrade = (headers) =>
+    new Promise((resolve) => {
+      const socket = net.connect(port, '127.0.0.1', () => {
+        socket.write(
+          [
+            'GET /__hydra/hmr HTTP/1.1',
+            `Host: 127.0.0.1:${port}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+            'Sec-WebSocket-Version: 13',
+            ...headers,
+          ].join('\r\n') + '\r\n\r\n',
+        );
+      });
+      let buf = '';
+      const done = () => {
+        socket.destroy();
+        resolve(/\s(\d{3})\s/.exec(buf.split('\r\n')[0] || '')?.[1] || 'none');
+      };
+      socket.on('data', (d) => {
+        buf += d.toString();
+        if (buf.includes('\r\n\r\n')) done();
+      });
+      socket.on('error', done);
+      setTimeout(done, 2000);
+    });
+  try {
+    assert.equal(await upgrade([`Origin: http://127.0.0.1:${port}`]), '101');
+    assert.notEqual(await upgrade([`Origin: http://evil.example:${port}`, `Host: evil.example:${port}`]), '101');
+    assert.notEqual(
+      await upgrade([`Origin: http://127.0.0.1:${port}`, 'Sec-Fetch-Site: cross-site']),
+      '101',
+    );
+  } finally {
+    hmr.close();
     await new Promise((resolve) => server.close(resolve));
   }
 });

@@ -83,7 +83,7 @@
         "middlewarePages": {
           "type": "boolean",
           "default": false,
-          "description": "Run `src/middleware.hys` for page requests too, not only for `/api`. Off by default: turning it on changes what an existing middleware sees, so it is opt-in rather than silent. When on, middleware runs before any page render and before the proxy, for a GET/HEAD whose last segment has no file extension. A redirect from middleware answers the request; a passing middleware may set response headers and cookies through the event."
+          "description": "Run `src/middleware.hys` for page requests too, not only for `/api`. Off by default: turning it on changes what an existing middleware sees, so it is opt-in rather than silent. When on, middleware runs before any page render and before the proxy, for a GET/HEAD whose last segment has no file extension (or is `index.html`, treated as the directory's page), and for `/__hydra/data` loader requests matched against the target URL's path. A redirect from middleware answers the request; a passing middleware may set response headers and cookies through the event."
         },
         "proxy": {
           "type": "object",
@@ -141,7 +141,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Which Origins may POST to an action or an API route (CSRF gate). List the site's public origins, e.g. [\"https://example.com\"]. Without it the check compares Origin to the Host header, which a DNS-rebinding attacker can make agree — so set this on anything real."
+          "description": "Which Origins may POST to an action or an API route (CSRF gate). List the site's public origins, e.g. [\"https://example.com\"]. Without it only a loopback origin (localhost, 127.0.0.1, [::1]) is accepted and the server warns at startup; the Host header is never consulted, because DNS rebinding makes Origin and Host agree. Set this on anything reachable beyond loopback."
         },
         "trustProxy": {
           "oneOf": [

@@ -221,10 +221,26 @@ export function createMockVscode() {
     workspace: {
       workspaceFolders: [],
       textDocuments: [],
+      // Older hosts predate restricted mode; the default here is the trusted
+      // shape (undefined, i.e. "not restricted"), and a test flips it to false.
+      isTrusted: true,
+      trustGrantedHandlers: [],
+      onDidGrantWorkspaceTrust(handler) {
+        mock.workspace.trustGrantedHandlers.push(handler);
+        return disposable;
+      },
       getConfiguration() {
         return {
           get(key, fallback) {
             return key in mock.config ? mock.config[key] : fallback;
+          },
+          inspect(key) {
+            return {
+              key,
+              defaultValue: undefined,
+              globalValue: mock.globalConfig?.[key],
+              workspaceValue: mock.workspaceConfig?.[key],
+            };
           },
         };
       },

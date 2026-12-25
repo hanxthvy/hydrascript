@@ -364,8 +364,13 @@ before.
 ```
 
 With it on, middleware runs for a **page request** — a `GET`/`HEAD` whose last
-segment has no file extension, and not `/api` or `/__hydra/…` — before the page
-is rendered and before the dev proxy:
+segment has no file extension (or is `index.html`, which serves the directory's
+page), and not `/api` or `/__hydra/…` — before the page is rendered and before
+the dev proxy. It also runs for `/__hydra/data` loader requests, against the
+target URL's path, so the data endpoint is not an unguarded door to a guarded
+loader. The path middleware sees is the once-decoded path the route matcher and
+the renderer use (`/dashboard/%2561dmin` reads as `/dashboard/%61dmin` on both
+sides, matching the same string).
 
 ```python
 # src/middleware.hys
@@ -380,7 +385,8 @@ export def handle(req):
 
 Static files are excluded on purpose: a static host has no middleware, so a
 `dist/` served by `hydra serve` must not behave differently from the same
-`dist/` on a CDN.
+`dist/` on a CDN. `<path>/index.html` is not a static asset here — a static host
+serves it as the page at `<path>`, so it is treated as one and guarded.
 
 ## Cookies, sessions, and a login
 
@@ -483,7 +489,10 @@ export def on_error(event, err):
   `{id, path, method, url, headers, _headers}`. Returning `redirect()` or `fail()`
   answers the request; returning nothing continues. Any other return value is
   ignored **with a line in the log**, because the usual accident is returning the
-  thing you just logged.
+  thing you just logged. A hook that throws, or an API bundle that fails to load,
+  answers `500` (`hook_threw` / `api_bundle_missing`): a broken gate never lets
+  the request through ungated. Headers and cookies the hook set are flushed with
+  the answer's real status, so a 5xx drops their `Set-Cookie`.
 - `on_error(event, err)` runs for a failure a handler answered itself (an API
   route, loader or action that threw) and for one that escaped to the framework's
   failure boundary. It is fire-and-forget: an async reporter is not awaited, and
@@ -516,8 +525,22 @@ the status the response actually got:
 **no** `Access-Control-*` header at all (which is what makes the browser refuse
 it — echoing back whatever `Origin` arrived is how an allowlist becomes a welcome
 mat), and `credentials: true` can never be combined with `*`, so the origin is
-echoed and `Vary: Origin` is set. `OPTIONS` is answered `204` before routing,
-because a browser sends it to a path that may have no handler yet.
+echoed and `Vary: Origin` is set (merged with any other `Vary` tokens a response
+already carries). `OPTIONS` is answered `204` before routing but below the rate
+limiter, because a browser sends it to a path that may have no handler yet and a
+preflight still costs a slot in the limiter's budget.
+
+## Origin checks and `server.allowedOrigins`
+
+State-changing requests (API routes and actions) are refused when
+`Sec-Fetch-Site: cross-site`, when `Origin` is `null`, or when the origin is not
+allowed. With `server.allowedOrigins` set, the list is the allowlist. Without
+it, only a **loopback** origin (`localhost`, `127.0.0.1`, `[::1]`) is trusted and
+the server prints a warning at startup — the `Host` header is not consulted,
+because DNS rebinding makes `Origin` and `Host` agree. A request with no
+`Origin` header (curl, a test, a server-to-server call) is still allowed. The HMR
+websocket in `hydra dev` uses the same allowlist (loopback-only when unset) and
+also refuses `Sec-Fetch-Site: cross-site`.
 
 ## `.env`, and the `PUBLIC_` split
 
@@ -575,11 +598,12 @@ What happens when it is granted (`--target node`):
   body. This is also true for a page that did NOT ask for caching: the tag is
   cheap and a 304 saves the transfer.
 
-**The rule that makes it safe:** an entry is only stored when the request carried
-no `Cookie` header. A page rendered for a signed-in visitor must never be handed
-to the next one, and "the loader checked" is not a guarantee a cache can be built
-on — so the check is the framework's. `revalidate(event, 0)` is the default and
-means no caching.
+**The rule that makes it safe:** an entry is only stored or served when the
+request carried no `Cookie` and no `Authorization` header. A page rendered for a
+signed-in visitor must never be handed to the next one, and "the loader checked"
+is not a guarantee a cache can be built on — so the check is the framework's.
+The cache key is the raw path plus the raw query, so `/a%3Fb` and `/a?b` are
+different entries. `revalidate(event, 0)` is the default and means no caching.
 
 Two limits, stated rather than discovered:
 
@@ -638,8 +662,11 @@ side becomes a build error:
 ```
 
 At runtime the catalog is `globalThis.__hydra_i18n`, or whatever `set_i18n()`
-was given. A missing key renders the `default` argument, then the key itself —
-never a thrown error in the middle of a render.
+was given. A server request opens its own store before the loader runs, so
+`set_i18n()` called in a loader belongs to that request and is carried into its
+render — concurrent requests cannot read each other's catalog. A missing key
+renders the `default` argument, then the key itself — never a thrown error in
+the middle of a render.
 
 ## Obfuscating a literal: `veil()`
 

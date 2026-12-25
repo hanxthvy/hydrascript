@@ -12,6 +12,77 @@ pass, say so plainly and link the way out in [MIGRATING.md](MIGRATING.md).
 
 ---
 
+## 0.16.2 — 2026-12-25
+
+An audit of the request path, the compiler's hostile-input boundaries and the
+editor extension found bypasses that each let a guard check one string while the
+handler acted on another, plus several places that failed open instead of
+closed. They were checked against the source and fixed here. No syntax changed
+and no public API was added. Three behaviours an operator will notice: a
+state-changing request without a configured `server.allowedOrigins` is now
+refused unless its Origin is loopback, a throwing `on_request` answers 500
+instead of running the request without the gate, and behind a proxy the rate
+limiter reads `X-Forwarded-For` right-to-left through the declared proxies. The
+config to set is in [MIGRATING.md](MIGRATING.md).
+
+### Fixed
+
+- **Routing decoded paths twice.** `decodePath` now decodes each segment exactly
+  once at the routing boundary; middleware, page middleware, the SSR renderer and
+  the action router all match the same string without decoding it again. Before,
+  `/api/%2561dmin` read as `/api/%61dmin` to the guard and matched `/api/admin`
+  for the handler.
+- **Page middleware covered too little.** With `server.middlewarePages` on,
+  middleware now also runs for `/__hydra/data` loader requests (against the
+  target URL's path) and for `<path>/index.html`, which previously reached the
+  guarded page's file without the guard.
+- **`on_request` failed open.** A hook that throws, or an API bundle that fails
+  to load, now answers 500 (`hook_threw` / `api_bundle_missing`) instead of
+  continuing without the gate. Hook and middleware response headers are deferred
+  and flushed with the answer's real status, so a 5xx drops their cookies.
+- **Origin checks trusted the Host header.** With no `server.allowedOrigins`, a
+  state-changing request is now accepted only from a loopback origin, and the
+  server warns at startup that the allowlist is unset. The HMR websocket rejects
+  cross-site and non-loopback origins the same way.
+- **The SSR page cache ignored `Authorization` and could collide entries.** A
+  request carrying `Authorization` is never served from the cache, and the cache
+  key is built from the raw path and raw query, so `/a%3Fb` and `/a?b` are
+  separate entries.
+- **Rate-limit buckets collapsed behind two proxies.** `X-Forwarded-For` is now
+  walked right-to-left, skipping addresses named in `server.trustProxy`, to find
+  the client. `OPTIONS` preflight is answered below the limiter and now consumes
+  the rate-limit budget.
+- **CORS lost `Vary` and the proxy leaked backend detail.** A per-origin
+  `Vary: Origin` is merged with any existing `Vary` tokens instead of replacing
+  them, and a proxy failure answers the redacted error envelope (`proxy_error`,
+  502; `proxy_target_invalid`, 500) with the real cause logged server-side.
+- **`set_i18n()` in a loader leaked across requests.** The request store now
+  opens before the loader runs, so a loader's `set_i18n()` is per-request state
+  carried into that request's render, not the process-global catalog.
+- **Compiler chain budget reset on nested expressions.** The expression chain
+  count is restored after a nested parse, and an index term is counted before
+  its sub-expression, so deeply nested binary, logical, membership or index
+  chains fail with the `expression chain is too long` diagnostic instead of
+  overflowing the stack. JS-target sourcemap `file` and `sources` are
+  JSON-escaped, so a path containing `"` or `\` produces a parseable map.
+- **`hydra analyze` followed `outputDir` out of the project.**
+  `outputDir` that resolves outside the project root (absolute or `..`) is
+  rejected and the default `dist` is used instead.
+- **`hydra init --force` wrote through a symlinked subdirectory.** Directories
+  are now created one component at a time, each checked with `symlink_metadata`,
+  and every write's parent must resolve inside the target root; a symlinked
+  `src/` or `public/` is refused before anything is written, with or without
+  `--force`.
+- **VS Code extension spawned workspace-local compilers in restricted
+  workspaces.** In an untrusted workspace, workspace `node_modules`/`bin` entries
+  and a workspace-scoped `hydra.compilerPath` are ignored; granting trust
+  re-resolves immediately. `editors/vscode/README.md` documents the order.
+- **Example configs bound all interfaces.** `examples/*/hydraconfig.json` now
+  bind `127.0.0.1` instead of `0.0.0.0`. `hydra run` writes its temporary script
+  into a private `mkdtemp` directory rather than a predictable name in `/tmp`.
+
+---
+
 ## 0.16.1 — 2026-11-26
 
 `veil()` needs a compiler that knows it, and 0.16.0's native binaries were built

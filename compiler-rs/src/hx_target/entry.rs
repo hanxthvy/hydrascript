@@ -171,12 +171,33 @@ impl JsEmitter {
                 encode_vlq(0)
             ));
         }
+        // Both names need the same escaping as `src`: a path with a `"` or `\`
+        // (C:\app\Page.hx) used to produce a map no consumer can parse.
+        // `json_escape` returns the quoted literal, so no quotes here.
         format!(
-            "{{\"version\":3,\"file\":\"{}\",\"sources\":[\"{}\"],\"sourcesContent\":[{}],\"names\":[],\"mappings\":\"{}\"}}",
-            filename.replace(".hx", ".js"),
-            filename,
+            "{{\"version\":3,\"file\":{},\"sources\":[{}],\"sourcesContent\":[{}],\"names\":[],\"mappings\":\"{}\"}}",
+            json_escape(&filename.replace(".hx", ".js")),
+            json_escape(filename),
             json_escape(src),
             segs.join(";")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sourcemap_escapes_the_filename() {
+        let mut em = JsEmitter::new();
+        em.head_lines = vec!["// [xihanzu-NR]".into()];
+        em.linemap = vec![1];
+        let map = em.sourcemap("C:\\app\\Page.hx", "a = 1\n");
+        assert!(map.contains("\"file\":\"C:\\\\app\\\\Page.js\""), "{map}");
+        assert!(map.contains("\"sources\":[\"C:\\\\app\\\\Page.hx\"]"), "{map}");
+        // A quote in the name must not close the JSON string early.
+        let map = em.sourcemap("a\".hx", "x = 1\n");
+        assert!(map.contains(r#""sources":["a\".hx"]"#), "{map}");
     }
 }

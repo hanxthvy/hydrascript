@@ -858,7 +858,11 @@ let ssr_seed: SsrSeed | null = null
  * Kept alongside the global rather than replacing it: the SSG pass renders
  * synchronously and does not need an async context, and the browser has none.
  */
-type Als = { run: <T>(store: SsrSeed, fn: () => T) => T; getStore: () => SsrSeed | undefined }
+type Als = {
+  run: <T>(store: SsrSeed, fn: () => T) => T
+  getStore: () => SsrSeed | undefined
+  enterWith?: (store: SsrSeed) => void
+}
 let als: Als | null = null
 let alsTried = false
 
@@ -936,7 +940,32 @@ export function __seed_for_ssr(seed: SsrSeed): void {
  * `use_loader`, `use_path`, the route table — reads this context and nothing
  * else, so two renders in flight cannot see each other's data.
  */
+export function __enter_ssr_seed(seed: SsrSeed): void {
+  // For the generated `loadFor`: a loader runs BEFORE the render opens its
+  // `withRequest` store, so `set_i18n` inside a loader used to find no seed and
+  // write the process-global catalog — one visitor's locale rendered into
+  // another's page. Entering the store on this request's chain first makes the
+  // loader's `set_i18n` request state, and `__with_ssr_seed` below carries the
+  // resulting catalog into the render.
+  //
+  // Nothing without AsyncLocalStorage: there is no request context to attach
+  // to, and the module slot is not request state (the server never renders
+  // without the injected store). ALWAYS replaces: the store stays on this async
+  // chain after the request ends, so a second sequential request on the same
+  // chain must not inherit the previous request's seed.
+  if (!seedStore() || typeof als!.enterWith !== 'function') return
+  als!.enterWith(seed)
+}
+
 export function __with_ssr_seed<T>(seed: SsrSeed, fn: () => T): T {
+  // A store already on this chain is this request's (see `__enter_ssr_seed`):
+  // what it learned — the loader's catalog — belongs to the render that
+  // follows, so a fresh seed inherits it rather than falling back to the
+  // module slot.
+  if (als) {
+    const inherited = als.getStore()
+    if (inherited && inherited !== seed && inherited.catalog && !seed.catalog) seed.catalog = inherited.catalog
+  }
   if (!seedStore()) {
     // No AsyncLocalStorage (a browser, or a Node without it): fall back to the
     // global slot with the same discipline the single-threaded path had. The

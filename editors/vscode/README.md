@@ -32,10 +32,13 @@ disagree with the build.
 
 ## Requirements
 
-- The `hydra` CLI. It is found in this order: `hydra.compilerPath`, the
-  `HYDRA_COMPILER` environment variable, the extension's own `bin/`, the
-  workspace's `node_modules/hydrascript` or `bin/`, a `cargo build` output, then
-  `PATH`.
+  - The `hydra` CLI. It is found in this order: `hydra.compilerPath`, the
+    `HYDRA_COMPILER` environment variable, the extension's own `bin/`, the
+    workspace's `node_modules/hydrascript` or `bin/`, a `cargo build` output, then
+    `PATH`. In a **restricted** (untrusted) workspace the two workspace entries
+    are skipped and a workspace-scoped `hydra.compilerPath` is ignored, so a
+    repository cannot get its own binary executed; grant trust and the extension
+    re-resolves immediately.
 - The CLI must be the **node runner** (`bin/hydra.js`), because `lsp` lives
   there. A bare native `bin/hydra` has `check`/`fmt` but no language server, and
   the extension says so in its log and falls back to running `check` on save.

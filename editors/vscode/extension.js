@@ -101,12 +101,34 @@ function isHydra(document) {
   return !!document && LANGS.includes(document.languageId);
 }
 
+/** Workspace folders may only contribute a compiler when the workspace is
+ *  trusted: a repository that ships `node_modules/hydrascript/bin/hydra.js`,
+ *  `bin/hydra` or a prebuilt binary would otherwise have its code run by the
+ *  extension in restricted mode. `isTrusted` is undefined on old hosts, which
+ *  predate restricted mode, so only an explicit `false` restricts. */
+function workspaceFoldersForCompiler() {
+  if (vscode.workspace.isTrusted === false) return [];
+  return (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+}
+
+/** The configured compiler path, ignoring a WORKSPACE-scoped value while the
+ *  workspace is untrusted: `hydra.compilerPath` in `.vscode/settings.json` is
+ *  workspace-controlled input too, and would point the spawn back at the repo. */
+function compilerSetting() {
+  const conf = config();
+  const inspected = typeof conf.inspect === 'function' ? conf.inspect('compilerPath') : undefined;
+  if (vscode.workspace.isTrusted === false && inspected && inspected.workspaceValue) {
+    return inspected.globalValue || '';
+  }
+  return conf.get('compilerPath', '');
+}
+
 function compiler() {
-  const setting = config().get('compilerPath', '');
+  const setting = compilerSetting();
   return resolveCompiler({
     setting,
     extensionPath: state.context.extensionPath,
-    workspaceFolders: (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath),
+    workspaceFolders: workspaceFoldersForCompiler(),
     exists: (p) => {
       try {
         return fs.existsSync(p);
@@ -816,6 +838,18 @@ async function activate(context) {
   state.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
   context.subscriptions.push(state.status);
   state.compiler = compiler();
+  if (vscode.workspace.isTrusted === false) {
+    log('restricted workspace: workspace-local compilers ignored; using bundled/PATH compiler only');
+  }
+  if (typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
+    context.subscriptions.push(
+      vscode.workspace.onDidGrantWorkspaceTrust(() => {
+        state.restarts = 0;
+        log('workspace trust granted; re-resolving the compiler');
+        startServer({ restart: true });
+      }),
+    );
+  }
 
   registerProviders(context);
   registerCommands(context);
