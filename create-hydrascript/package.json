@@ -1,6 +1,6 @@
 {
   "name": "create-hydrascript",
-  "version": "0.16.1",
+  "version": "0.16.2",
   "description": "Scaffold a HydraScript project: npm create hydrascript@latest my-app",
   "type": "module",
   "bin": {

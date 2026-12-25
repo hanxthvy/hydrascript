@@ -20,6 +20,65 @@ written to avoid.
 
 ---
 
+## 0.16.1 -> 0.16.2
+
+Security release. Nothing in your source needs an edit; four things an operator
+running a server should set or expect.
+
+### 1. `server.allowedOrigins` (or leave loopback-only)
+
+With no allowlist configured, a state-changing request (API route or action) is
+accepted only when its `Origin` is loopback (`localhost`, `127.0.0.1`, `[::1]`),
+and the server prints a warning at startup. Before, the check compared `Origin`
+to the client-supplied `Host` header, which DNS rebinding can make agree — so a
+public deployment that relied on that now refuses its own browser origins.
+
+```json
+// hydraconfig.json
+{ "server": { "allowedOrigins": ["https://example.com"] } }
+```
+
+Bind each origin exactly as the browser sends it (scheme + host, port if any). If
+the app is only ever opened on the machine running the server, nothing is
+required. The HMR websocket in `hydra dev` uses the same allowlist; with none, it
+accepts loopback origins only.
+
+### 2. `server.trustProxy` behind a proxy
+
+`X-Forwarded-For` is now walked right-to-left, skipping addresses named in
+`server.trustProxy`, and the first untrusted hop is the rate-limit client. Behind
+one proxy, `trustProxy` must name the proxy (as before); behind two or more, list
+every proxy hop so each visitor gets a bucket instead of the last proxy's. An
+empty list, or `trustProxy: false`, still uses the socket address;
+`trustProxy: true` trusts every peer and keeps the rightmost hop as the client
+(it cannot tell hops apart).
+
+```json
+{ "server": { "trustProxy": "127.0.0.1, 10.0.0.1" } }
+```
+
+`OPTIONS` preflight is answered below the limiter and now consumes the same
+rate-limit budget as any other method.
+
+### 3. `on_request` failures answer 500
+
+A hook that throws, or an API bundle that will not load, now answers `500`
+(`hook_threw` / `api_bundle_missing`) instead of running the request without the
+gate. If you had a hook that threw on some requests and relied on them passing
+through, make it return `None` on those paths. Hook and middleware response
+headers are flushed with the answer's real status, so a 5xx drops their cookies.
+
+### 4. `hydra init --force` refuses symlinked paths
+
+`hydra init --force` (and plain `hydra init`) now refuses to create a scaffolded
+directory through a symlink or to write a file whose parent resolves outside the
+target directory; it exits 1 with `refusing to scaffold through ...` or
+`refusing to write ... outside ...`. `--force` does not bypass this check. Pass
+a real directory, or remove the symlink, when re-scaffolding into an existing
+tree.
+
+---
+
 ## 0.13.1 -> 0.13.2
 
 ### 1. Tailwind is yours to install

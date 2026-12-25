@@ -141,13 +141,35 @@ fn output_dir_name(dir: &Path) -> String {
         if let Ok(config) = Json::parse(&text) {
             if let Some(name) = config.get("outputDir").and_then(|v| v.as_str()) {
                 let name = name.strip_prefix("./").unwrap_or(name);
-                if !name.is_empty() {
+                // A config from a checkout/PR must not point outside the project:
+                // `../x` or `/etc` made `analyze` read and echo a metafile from
+                // anywhere the user can read. Absolute paths and `..` are both
+                // rejected; the default `dist` is used instead.
+                if !name.is_empty() && Path::new(name).is_relative() && is_contained(dir, name) {
                     return name.to_string();
                 }
             }
         }
     }
     "dist".to_string()
+}
+
+/// Whether `dir/name` stays inside `dir` once symlinks and `..` are resolved.
+fn is_contained(dir: &Path, name: &str) -> bool {
+    let root = match dir.canonicalize() {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let candidate = root.join(name);
+    // Existing path: canonicalize resolves symlinks and `..` for real.
+    if let Ok(canon) = candidate.canonicalize() {
+        return canon.starts_with(&root);
+    }
+    // Not created yet: reject any `..` segment lexically instead.
+    if name.split(['/', '\\']).any(|part| part == "..") {
+        return false;
+    }
+    candidate.starts_with(&root)
 }
 
 // ---------------------------------------------------------------------------
@@ -1593,6 +1615,48 @@ mod tests {
         assert_eq!(output_dir_name(&tree.root), "build");
         tree.write("hydraconfig.json", "not json");
         assert_eq!(output_dir_name(&tree.root), "dist", "a broken config falls back");
+    }
+
+    #[test]
+    fn output_dir_name_rejects_traversal_and_absolute_paths() {
+        let tree = TempTree::new("outdir-traversal");
+        tree.write("hydraconfig.json", r#"{"outputDir": "../outside"}"#);
+        assert_eq!(
+            output_dir_name(&tree.root),
+            "dist",
+            "a parent-relative outputDir must not escape the project root"
+        );
+        tree.write("hydraconfig.json", r#"{"outputDir": "/tmp"}"#);
+        assert_eq!(output_dir_name(&tree.root), "dist");
+        tree.write("hydraconfig.json", r#"{"outputDir": "dist/../.."}"#);
+        assert_eq!(output_dir_name(&tree.root), "dist");
+        tree.write("hydraconfig.json", r#"{"outputDir": "build/out"}"#);
+        assert_eq!(output_dir_name(&tree.root), "build/out");
+    }
+
+    #[test]
+    fn analyze_does_not_read_a_traversed_fallback_metafile() {
+        let tree = TempTree::new("analyze-traversal");
+        tree.write("hydraconfig.json", r#"{"outputDir": "../outside"}"#);
+        // A readable .hydra-build.json in the directory the config names would
+        // be the file `analyze` leaks if containment were not enforced.
+        let outside = tree.root.parent().unwrap().join(format!(
+            "hydra-tools-outside-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            outside.join(".hydra-build.json"),
+            r#"{"outputs":{"leak.js":{"bytes":1,"inputs":{}}}}"#,
+        )
+        .unwrap();
+        let arg = tree.root.to_string_lossy().to_string();
+        assert_eq!(analyze(&[arg]), ExitCode::from(1));
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]

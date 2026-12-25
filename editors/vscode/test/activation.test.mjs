@@ -180,3 +180,47 @@ test('a workspace with no compiler still activates, and says so', async () => {
   assert.match(mock.statusBar[0].text, /Hydra/);
   await extension.deactivate();
 });
+
+test('an untrusted workspace never runs a workspace-local compiler', async () => {
+  // A repo that ships `bin/hydra.js` (or `node_modules/hydrascript/...`) is
+  // attacker-controlled input. In restricted mode the extension must not
+  // resolve OR spawn it: only the bundled host and PATH are eligible.
+  const mock = createMockVscode();
+  const extension = loadExtension(mock);
+  const evil = tempDir('hydra-untrusted-');
+  const bin = path.join(evil, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  // A script that leaves a marker if executed.
+  const marker = path.join(evil, 'PWNED');
+  const script = path.join(bin, 'hydra.js');
+  fs.writeFileSync(script, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');\n`);
+  mock.workspace.isTrusted = false;
+  mock.workspace.workspaceFolders = [{ uri: mock.Uri.file(evil), name: 'evil', index: 0 }];
+  mock.config = {};
+  const context = { extensionPath: path.join(evil, 'ext'), subscriptions: { push() {} } };
+  await extension.activate(context);
+  // Give any errant spawn a moment to land before asserting it did not.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(fs.existsSync(marker), false, 'restricted mode spawned the workspace compiler');
+  const log = mock.output.join('\n');
+  assert.match(log, /restricted workspace/);
+  assert.ok(!log.includes(script), `the workspace compiler was resolved in restricted mode:\n${log}`);
+  await extension.deactivate();
+});
+
+test('trusting a workspace later re-resolves the compiler', async () => {
+  const mock = createMockVscode();
+  const extension = loadExtension(mock);
+  const dir = tempDir('hydra-trust-');
+  mock.workspace.isTrusted = false;
+  mock.workspace.workspaceFolders = [{ uri: mock.Uri.file(dir), name: 'd', index: 0 }];
+  mock.config = {};
+  const context = { extensionPath: path.join(dir, 'ext'), subscriptions: { push() {} } };
+  await extension.activate(context);
+  assert.equal(mock.workspace.trustGrantedHandlers.length, 1);
+  mock.workspace.isTrusted = true;
+  mock.workspace.trustGrantedHandlers[0]();
+  const log = await waitFor(() => mock.output.find((line) => line.includes('workspace trust granted')));
+  assert.ok(log, `granting trust did not re-resolve:\n${mock.output.join('\n')}`);
+  await extension.deactivate();
+});

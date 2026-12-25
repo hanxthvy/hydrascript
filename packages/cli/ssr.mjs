@@ -27,7 +27,7 @@ import { PassThrough } from 'node:stream';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
-import { matchRoute } from '../../runtime/router-core.js';
+import { decodePath, matchDecoded } from '../../runtime/router-core.js';
 import { flushHeaderBag } from './headers-out.mjs';
 import { applyMeta } from './meta.mjs';
 import { readBody, requestFor } from './actions.mjs';
@@ -317,10 +317,16 @@ export async function createRenderer({ cwd, bundlePath, shellPath }) {
     get routes() {
       return routes();
     },
-    /** The match for a URL, or null. */
-    match(url) {
-      const clean = String(url || '/').split('#')[0].split('?')[0];
-      return matchRoute(clean, routes());
+    /**
+     * The match for a URL, or null.
+     *
+     * The same ONE decode the runner's middleware used (`decodePath`), matched
+     * without decoding again. Matching the RAW path a second way is how
+     * `/dashboard/%2561dmin` passed a guard on the decoded path and still
+     * rendered the `/dashboard/admin` route.
+     */
+    match(url, decoded = false) {
+      return matchDecoded(decoded ? String(url) : decodePath(url), routes());
     },
     /**
      * Render one URL. `request` is passed through to the loader so it can see
@@ -330,9 +336,9 @@ export async function createRenderer({ cwd, bundlePath, shellPath }) {
      * — the first version passed the path only, so the server rendered with
      * one value and hydration used another.
      */
-    async render(url, { request = null } = {}) {
+    async render(url, { request = null, decoded = false } = {}) {
       ensureFresh();
-      const hit = this.match(url);
+      const hit = this.match(url, decoded);
       if (!hit) return null;
       const params = hit.params;
       const pattern = hit.route.pattern;
@@ -425,7 +431,7 @@ export async function createRenderer({ cwd, bundlePath, shellPath }) {
     async renderPageStream(url, opts = {}) {
       if (!canStream) return null;
       ensureFresh();
-      const hit = this.match(url);
+      const hit = this.match(url, opts.decoded === true);
       if (!hit) return null;
       const params = hit.params;
       const pattern = hit.route.pattern;
@@ -584,9 +590,9 @@ export async function createRenderer({ cwd, bundlePath, shellPath }) {
       return { pattern, params, data, meta: hit.route.meta || null, intent: null, stream: out };
     },
     /** Run just the loader, for the data endpoint. */
-    async load(url, { request = null } = {}) {
+    async load(url, { request = null, decoded = false } = {}) {
       ensureFresh();
-      const hit = this.match(url);
+      const hit = this.match(url, decoded);
       if (!hit) return null;
       const pattern = hit.route.pattern;
       const data = await mod.loadFor(pattern, hit.params, url, request);
@@ -637,6 +643,11 @@ export async function createRenderer({ cwd, bundlePath, shellPath }) {
  */
 export async function handleDataRequest(req, res, renderer, url, opts = {}) {
   const parsed = new URL(url, 'http://localhost');
+  // The query value is ALREADY decoded once by `URLSearchParams`. Matching it
+  // with `decoded: true` below keeps it at one decode, the same count the page
+  // middleware and the route matcher use — decoding again is how
+  // `/dashboard/%2561dmin` reached the guarded route's loader through this
+  // endpoint.
   const target = parsed.searchParams.get('url');
   const json = (status, body) => {
     // `no-store` + `Vary`: the same URL answers differently per visitor (the
@@ -656,6 +667,9 @@ export async function handleDataRequest(req, res, renderer, url, opts = {}) {
     // Cookies a loader set while this ran (`cookies(event).set(...)`) ride the
     // bag on the request object and are written here, once, before the status
     // line — a 5xx drops them, which is the rule in headers-out.mjs.
+    // A hook or page middleware that ran before this endpoint put its headers in
+    // this bag; they leave with the answer's real status, so a 5xx drops them.
+    flushHeaderBag(res, opts.headerBag, status);
     flushHeaderBag(res, opts.request && opts.request._headers, status);
     res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
@@ -675,7 +689,7 @@ export async function handleDataRequest(req, res, renderer, url, opts = {}) {
     // reads `cookie`/`authorization` saw the real value on first paint and an
     // empty headers object on client navigation — so a header-based guard either
     // denied wrongly or silently served the public branch.
-    out = await renderer.load(target, { request: opts.request || null });
+    out = await renderer.load(target, { request: opts.request || null, decoded: true });
   } catch (e) {
     // The loader threw. Reporting that is the whole point: a page that renders
     // an empty list because the fetch failed looks identical to one that has no

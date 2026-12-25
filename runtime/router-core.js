@@ -39,8 +39,33 @@ export function compareRoutes(a, b) {
   return String(a.pattern).localeCompare(String(b.pattern));
 }
 
-/** Split a URL path into decoded segments. `/` is the empty list. */
-export function pathSegments(urlPath) {
+/**
+ * Decode a URL path ONCE, segment by segment, at the routing boundary.
+ *
+ * The single canonical decode. Callers route on the RAW path (`matchRoute`
+ * decodes through `pathSegments`, which uses the same `decodePart`) and hand
+ * middleware the decoded path this returns — so a guard on `req.path` and the
+ * route that answers see the SAME string. Decoding the already-decoded path a
+ * second time is what let `/api/%2561dmin` pass a guard on `/api/admin`.
+ *
+ * A malformed escape stays literal rather than throwing: the URL simply will
+ * not match, and the caller's 404 is the right answer.
+ */
+export function decodePath(urlPath) {
+  let withoutQuery = String(urlPath ?? '/').split('#')[0].split('?')[0];
+  if (withoutQuery.length > 1 && withoutQuery.endsWith('/')) {
+    withoutQuery = withoutQuery.replace(/\/+$/, '');
+  }
+  const trimmed = withoutQuery.replace(/^\/+/, '').replace(/\/+$/, '');
+  if (trimmed === '') return '/';
+  // Segments joined plainly: a segment whose decode contains `/` makes the guard
+  // read MORE path than the matcher (which keeps it one segment), so a guard can
+  // only become stricter, never skip a route `/admin%2Fsecret` could hit.
+  return '/' + trimmed.split('/').map(decodePart).join('/');
+}
+
+/** Split an already-decoded path into segments. `/` is the empty list. */
+function splitSegments(urlPath) {
   const raw = String(urlPath ?? '/');
   // A query string or hash is not part of the route.
   let withoutQuery = raw.split('#')[0].split('?')[0];
@@ -56,7 +81,12 @@ export function pathSegments(urlPath) {
   // root URL has to become the empty LIST, or `/` stops resolving to `/`.
   const trimmed = withoutQuery.replace(/^\/+/, '').replace(/\/+$/, '');
   if (trimmed === '') return [];
-  return trimmed.split('/').map(decodePart);
+  return trimmed.split('/');
+}
+
+/** Split a URL path into decoded segments. `/` is the empty list. */
+export function pathSegments(urlPath) {
+  return splitSegments(urlPath).map(decodePart);
 }
 
 function decodePart(part) {
@@ -132,7 +162,22 @@ export function matchSegments(urlParts, patternParts) {
  * no second pass and no scoring here.
  */
 export function matchRoute(urlPath, routes) {
-  const parts = pathSegments(urlPath);
+  return matchSegmentsOf(pathSegments(urlPath), routes);
+}
+
+/**
+ * Resolve a path that has ALREADY been decoded once, without decoding again.
+ *
+ * The server boundaries decode once (`decodePath`) and hand the result both to
+ * middleware and to this. Matching the decoded string with `matchRoute` would
+ * decode a second time, so `/dashboard/%2561dmin` reached `/dashboard/admin`
+ * while the guard read the harmless form.
+ */
+export function matchDecoded(decodedPath, routes) {
+  return matchSegmentsOf(splitSegments(decodedPath), routes);
+}
+
+function matchSegmentsOf(parts, routes) {
   for (const route of routes || []) {
     const params = matchSegments(parts, route.segments || []);
     if (params) return { route, params };

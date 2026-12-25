@@ -443,8 +443,8 @@ lewat `scripts/fast-refresh-probe.mjs`:
 
 ## Status saat ini
 
-Versi: **0.16.1**.
+Versi: **0.16.2**.
 Seluruh target roadmap dari v0.6 sampai v0.15 telah selesai dirilis dan diverifikasi.
 Tidak ada target yang berstatus `open`, `next`, atau `unreleased`.
-Cakupan pengujian: **435 tes Rust** (298 unit + 137 integrasi) dan **310 tes
-Node** di 38 suite. Sintaks bahasa tetap beku di 0.3.
+Cakupan pengujian: **442 tes Rust** (305 unit + 137 integrasi) dan **331 tes
+Node** di 40 suite. Sintaks bahasa tetap beku di 0.3.

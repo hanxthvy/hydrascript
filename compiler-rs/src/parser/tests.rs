@@ -888,3 +888,57 @@ use crate::error::CompileError;
             .unwrap();
         handler.join().unwrap();
     }
+
+    #[test]
+    fn parenthesised_operands_do_not_reset_chain_budget() {
+        // `expr()` used to zero `self.chain` on entry; a parenthesised operand
+        // re-entered it and every term restarted from zero. 300 terms is past
+        // MAX_CHAIN (200) and below MAX_DEPTH (128 nested parens per term are
+        // not nested, each closes before the next), so cleaning out the reset
+        // must produce a diagnostic, not a 300-deep tree.
+        let run = |src: String| {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || parse_err(&src))
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        for (label, expr) in [
+            ("binary", vec!["1"; 300].join(" + (1) + ")),
+            ("logical", vec!["a"; 300].join(" or (a) or ")),
+            ("membership", vec!["1"; 300].join(" in (1) in ")),
+        ] {
+            let src = format!("component A():\n    x = {}\n", expr);
+            let err = run(src);
+            assert!(
+                err.msg.contains("expression chain is too long"),
+                "{label}: got {:?}",
+                err.msg
+            );
+        }
+    }
+
+    #[test]
+    fn postfix_chain_with_nested_argument_or_index_is_bounded() {
+        let run = |src: String| {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || parse_err(&src))
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        for (label, expr) in [
+            ("call", format!("f{}(1)", "()".repeat(300))),
+            ("index", format!("a{}", "[0]".repeat(300))),
+        ] {
+            let src = format!("component A():\n    x = {}\n", expr);
+            let err = run(src);
+            assert!(
+                err.msg.contains("expression chain is too long"),
+                "{label}: got {:?}",
+                err.msg
+            );
+        }
+    }

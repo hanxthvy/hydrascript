@@ -35,6 +35,7 @@ import {
   hooksFor,
   reportError,
   isPageRequest,
+  decodePath,
   droppedForStatic,
 } from './api-routes.mjs';
 import { attachSocketServer, injectHmrClient } from './hmr.mjs';
@@ -3153,6 +3154,24 @@ function normalizeAddress(addr) {
  * class of "the framework broke my site" that is worse than an absent header.
  * It belongs in `server.headers` when a project wants it, which is supported.
  */
+/** Union of Vary tokens, so a per-origin CORS `Vary: Origin` survives a site that also varies on more. */
+function varyMerge(...values) {
+  const seen = new Set();
+  const out = [];
+  for (const value of values) {
+    if (!value) continue;
+    const parts = Array.isArray(value) ? value : String(value).split(',');
+    for (const raw of parts) {
+      const token = String(raw).trim();
+      const key = token.toLowerCase();
+      if (!token || seen.has(key)) continue;
+      seen.add(key);
+      out.push(token);
+    }
+  }
+  return out.join(', ');
+}
+
 function baseHeaders() {
   return {
     'X-Content-Type-Options': 'nosniff',
@@ -3315,13 +3334,13 @@ function matchProxy(proxy, reqPath) {
  * prefix is preserved (`/api/users` reaches the backend as `/api/users`), which
  * is what the app asked for.
  */
-function proxyRequest(req, res, target, rawPath, rawUrl) {
+function proxyRequest(req, res, target, rawPath, rawUrl, headerBag = null) {
   let url;
   try {
     url = new URL(target);
   } catch {
-    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end(`[hydra] invalid proxy target: ${target}`);
+    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(errorBody('proxy_target_invalid', 'invalid proxy target', null, 500)));
     return;
   }
 
@@ -3379,6 +3398,9 @@ function proxyRequest(req, res, target, rawPath, rawUrl) {
     (proxyRes) => {
       const outHeaders = { ...proxyRes.headers };
       for (const name of HOP_BY_HOP) delete outHeaders[name];
+      // Hook/middleware headers ride the backend's real status, so a 5xx from
+      // the backend still drops their cookies.
+      flushHeaderBag(res, headerBag, proxyRes.statusCode || 502);
       res.writeHead(proxyRes.statusCode || 502, outHeaders);
       proxyRes.on('error', () => res.destroy());
       proxyRes.pipe(res);
@@ -3391,8 +3413,10 @@ function proxyRequest(req, res, target, rawPath, rawUrl) {
       res.destroy();
       return;
     }
-    res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end(`[hydra] proxy error for ${rawPath}: ${err.message}`);
+    // Log the real cause server-side; the client gets the redactable envelope.
+    console.error(`[hydra] proxy error for ${rawPath}: ${err && err.message ? err.message : err}`);
+    res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(errorBody('proxy_error', 'bad gateway', null, 502)));
   });
   req.on('error', () => proxyReq.destroy());
   // A client that goes away must not leave the upstream request (and its
@@ -3605,11 +3629,16 @@ export function crossOriginRefused(req, opts = {}) {
     });
   }
 
-  // Fallback: header-vs-header. Weaker by construction (a rebinding attacker makes
-  // both sides agree), so it is stated as such — `server.allowedOrigins` is the
-  // supported answer, and the framework warns at startup when it is missing.
-  const host = req.headers.host || '';
-  return !parsed.host || parsed.host !== host;
+  // No allowlist: only a loopback origin is trusted. Comparing Origin host to the
+  // client-supplied Host header is defeated by DNS rebinding (both agree), so
+  // the Host header is not consulted at all; a public deployment names its
+  // origins in `server.allowedOrigins` (warned at startup when unset).
+  const loopback =
+    parsed.hostname === 'localhost' ||
+    parsed.hostname === '127.0.0.1' ||
+    parsed.hostname === '[::1]' ||
+    parsed.hostname === '::1';
+  return !loopback;
 }
 
 async function handleAction(req, res, reqPath, rawUrl, bundlePath, opts = {}) {
@@ -3645,7 +3674,11 @@ async function handleAction(req, res, reqPath, rawUrl, bundlePath, opts = {}) {
     sendError(res, 500, 'actions_unavailable', `could not load actions: ${e.message}`);
     return;
   }
-  const hit = mod && mod.actionFor ? mod.actionFor(reqPath) : null;
+  // The RAW path: the action bundle matches with ONE segment decode, the same
+  // decode `reqPath` (the hook's `event.path`) is built from, so the checked and
+  // executed routes are the same string.
+  const rawPath = rawUrl.split('?')[0];
+  const hit = mod && mod.actionFor ? mod.actionFor(rawPath) : null;
   if (!hit) {
     sendError(res, 405, 'no_action', `no action for ${req.method} ${reqPath}`, {
       hint: 'a route accepts a mutation only if a .server.hys beside it exports `action`',
@@ -3674,6 +3707,9 @@ async function handleAction(req, res, reqPath, rawUrl, bundlePath, opts = {}) {
     // The action's response headers, collected during the call and written
     // once the answer is known — a 5xx drops the cookies (see headers-out.mjs).
     const hdrs = newHeaderBag();
+    // Headers an earlier layer (`on_request`, page middleware) collected: they
+    // leave with this answer's status, so a 5xx drops their cookies.
+    if (Array.isArray(opts.headerBag)) hdrs.push(...opts.headerBag);
     const out = await hit.fn({
       params: hit.params,
       url: reqPath,
@@ -3744,10 +3780,11 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
    */
   const pageCache = new Map();
   const PAGE_CACHE_MAX_ENTRIES = 200;
-  // The key a rendered page is cached under. `req.url` verbatim split the same
-  // page into one entry per query-string spelling and per absolute-URI form; the
-  // path plus the query it was rendered for is the whole identity.
-  const pageCacheKey = (urlPath, search) => urlPath + (search ? `?${search}` : '');
+  // The key a rendered page is cached under: the RAW path and RAW query the
+  // renderer receives. Built from the decoded path instead, `/a%3Fb` and `/a?b`
+  // collided on one entry and one URL's body was served for the other. NUL is
+  // the separator because it cannot occur in either part.
+  const pageCacheKey = (rawPathValue, rawSearch) => rawPathValue + '\0' + rawSearch;
   // `Vary` on EVERY rendered page, cached or not. The body depends on the
   // request's cookies and authorization header, and a shared cache storing the
   // anonymous copy would hand it to a logged-in visitor.
@@ -3886,11 +3923,19 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     if (!dariProxy) return socketAddr;
     const h = req.headers['x-forwarded-for'];
     if (!h) return socketAddr;
-    // Rantai proxy: entri PALING KANAN adalah yang paling dekat dengan kita,
-    // dan itu yang paling sulit dipalsukan. Entri paling kiri berasal dari
-    // klien dan bisa berisi apa saja.
+    // Walk the chain from the right: skip every hop that is itself a declared
+    // trusted proxy, and take the first untrusted address (the client). The
+    // rightmost entry alone is the previous hop's address, so behind two or
+    // more trusted proxies every client would share one rate-limit bucket.
+    // `trustProxy: true` cannot distinguish hops, so it keeps the rightmost
+    // entry as the client.
+    const skipListed = opts.trustProxy === true ? () => false : trustProxy;
     const chain = String(h).split(',').map((x) => x.trim()).filter(Boolean);
-    return chain.length ? chain[chain.length - 1] : socketAddr;
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      const ip = normalizeAddress(chain[i]);
+      if (!skipListed(ip)) return ip;
+    }
+    return socketAddr;
   };
 
   const RATE_LIMIT_MAX_ENTRIES = 10000;
@@ -4059,17 +4104,10 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
 
     // CORS, for the browser's benefit only: a request with no Origin is not a
     // browser request and gets nothing (see corsHeaders).
+    let cors = null;
     if (opts.cors) {
-      const cors = corsHeaders(opts.cors, req.headers.origin);
+      cors = corsHeaders(opts.cors, req.headers.origin);
       for (const [name, value] of Object.entries(cors)) res.setHeader(name, value);
-      // The preflight is answered HERE, before routing: a browser sends OPTIONS
-      // to a path that may have no handler at all, and an `Allow` computed from
-      // the API table would refuse a route the page is about to call.
-      if (req.method === 'OPTIONS' && Object.keys(cors).length > 0) {
-        res.writeHead(204, { 'Content-Length': '0' });
-        res.end();
-        return;
-      }
     }
 
     if (rateLimitCfg && rateLimitState) {
@@ -4110,13 +4148,29 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
       }
     }
 
+    // The preflight is answered below the rate limiter, before routing: a browser
+    // sends OPTIONS to a path that may have no handler at all, and an `Allow`
+    // computed from the API table would refuse a route the page is about to call.
+    // Below the limiter so OPTIONS consumes the same budget as every other method.
+    if (cors && req.method === 'OPTIONS' && Object.keys(cors).length > 0) {
+      res.writeHead(204, { 'Content-Length': '0' });
+      res.end();
+      return;
+    }
+
     const rawUrl = req.url || '/';
     const queryAt = rawUrl.indexOf('?');
     const rawPath = queryAt === -1 ? rawUrl : rawUrl.slice(0, queryAt);
 
+    // The routing boundary's ONE decode: `decodePath` decodes each segment
+    // once and keeps a malformed escape literal, so every layer below sees the
+    // SAME string and matching never decodes it again.
     let reqPath;
     try {
-      reqPath = decodeURIComponent(rawPath);
+      // Validated once, then decoded segment-wise — the same decode the matcher
+      // does, from the same raw string.
+      decodeURIComponent(rawPath);
+      reqPath = decodePath(rawPath);
     } catch {
       // A malformed percent-escape is a bad request, not a crash.
       res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -4133,8 +4187,22 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     // answer, return nothing to continue. Anything else is ignored with a line
     // in the log rather than quietly becoming the response, because a hook that
     // returns "the thing I logged" is the most likely accident here.
+    // The hook headers must not commit a status: a cookie set here rode out on a
+    // 200 even when routing then failed with a 500. They merge into `pageHeaders`
+    // and are flushed with the answer that is actually written, whose status the
+    // 5xx rule reads.
+    let pageHeaders = [];
     if (opts.api) {
-      const hooks = hooksFor(opts.api);
+      let loadError = null;
+      const hooks = hooksFor(opts.api, (e) => {
+        loadError = e;
+      });
+      if (loadError) {
+        // The bundle exists but would not load, so the gate it holds is gone.
+        // Continuing would run API/proxy/actions/SSR without `on_request`.
+        sendError(res, 500, 'api_bundle_missing', 'the API bundle could not be loaded; run `hydra build` again');
+        return;
+      }
       if (hooks && typeof hooks.on_request === 'function') {
         const hookBag = newHeaderBag();
         const event = {
@@ -4149,8 +4217,11 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
         try {
           verdict = await hooks.on_request(event);
         } catch (e) {
+          // A hook that throws is a broken gate, not a missing one. Failing the
+          // request is the only answer that does not silently skip the check.
           console.error(`[hydra] on_request threw for ${req.method} ${reqPath}: ${e && e.message ? e.message : e}`);
-          verdict = null;
+          sendError(res, 500, 'hook_threw', 'on_request threw');
+          return;
         }
         if (verdict !== undefined && verdict !== null && verdict !== false) {
           const intent = httpIntent(verdict);
@@ -4163,9 +4234,8 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
             `[hydra] on_request returned a value that is not redirect()/fail(); ignored. ` +
               `Return None to continue, or a redirect/fail to answer.`,
           );
-        } else {
-          flushHeaderBag(res, hookBag, 200);
         }
+        pageHeaders = hookBag;
       }
     }
 
@@ -4180,11 +4250,13 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     // flushed with whatever page answer is finally written, so a session
     // refresh from middleware is not lost, and a page that then fails with a 5xx
     // still drops the cookies.
-    let pageHeaders = [];
     if (opts.pageMiddleware && isPageRequest(req.method, reqPath)) {
-      const mw = await handlePageMiddleware(req, res, rawUrl, opts.api, {});
+      // `reqPath` (already decoded at this boundary), not `rawUrl`: the middleware
+      // gets the same once-decoded path the route matcher and SSR will use, so a
+      // guard and the page it guards agree.
+      const mw = await handlePageMiddleware(req, res, reqPath, opts.api, { decoded: true });
       if (mw.answered) return;
-      pageHeaders = mw.headers || [];
+      pageHeaders = pageHeaders.concat(mw.headers || []);
     }
 
     // The API layer first: `src/api` is part of the project, and the SPA
@@ -4208,6 +4280,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
       // this and returning unconditionally left the request hanging with no
       // response at all — a timeout, which reads as "the server is down".
       const answered = await handleApiRequest(req, res, rawUrl, opts.api, {
+        headerBag: pageHeaders,
         bodyLimit: bodyLimitBytes,
         // Kebijakan origin yang SAMA dengan actions. Tanpa ini, API route
         // adalah pintu kedua yang bisa mengubah state tanpa lapisan apa pun,
@@ -4222,7 +4295,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     // and the SPA fallback below would otherwise hand it index.html with a 200.
     const target = matchProxy(proxy, reqPath);
     if (target) {
-      proxyRequest(req, res, target, reqPath, rawUrl);
+      proxyRequest(req, res, target, reqPath, rawUrl, pageHeaders);
       return;
     }
 
@@ -4236,6 +4309,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
       await handleAction(req, res, reqPath, rawUrl, opts.actions, {
         bodyLimit: bodyLimitBytes,
         allowedOrigins: opts.allowedOrigins,
+        headerBag: pageHeaders,
       });
       return;
     }
@@ -4299,6 +4373,25 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     // would otherwise hand it index.html with a 200 — a JSON endpoint that
     // answers HTML is worse than one that is missing.
     if (reqPath === '/__hydra/data' && opts.ssr) {
+      // The loader this endpoint runs is the same loader the page runs, so the
+      // page middleware has to answer for the target first — otherwise
+      // `/__hydra/data?url=/dashboard` is an unguarded door to the loader.
+      if (opts.pageMiddleware) {
+        let dataTarget = null;
+        try {
+          dataTarget = new URL(rawUrl, 'http://localhost').searchParams.get('url');
+        } catch {
+          dataTarget = null;
+        }
+        if (dataTarget) {
+          const targetPath = dataTarget.split('#')[0].split('?')[0];
+          if (isPageRequest('GET', targetPath)) {
+            const mw = await handlePageMiddleware(req, res, targetPath, opts.api, { decoded: true });
+            if (mw.answered) return;
+            pageHeaders = pageHeaders.concat(mw.headers || []);
+          }
+        }
+      }
       // The bag rides on the request object, which is the same object the
       // generated `__event` copies onto the loader's event — so a loader that
       // refreshes a session cookie during a client-side navigation writes it
@@ -4306,6 +4399,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
       const reqData = requestFor(req, rawUrl, '');
       reqData._headers = newHeaderBag();
       handleDataRequest(req, res, opts.ssr, rawUrl, {
+        headerBag: pageHeaders,
         // The same request object the render path builds. Without it a loader
         // reading `cookie`/`authorization` saw the real value on first paint and
         // an EMPTY headers object on client navigation, so a header-based guard
@@ -4451,14 +4545,14 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
           // Before the renderer: a fresh entry means the loader does not run at
           // all, which is the entire point of caching. `If-None-Match` is
           // answered here too, so a returning visitor transfers headers only.
-          const cacheKey = pageCacheKey(reqPath, rawUrl.slice(queryAt === -1 ? rawUrl.length : queryAt + 1));
+          const cacheKey = pageCacheKey(rawPath, queryAt === -1 ? '' : rawUrl.slice(queryAt + 1));
           const cachedPage = pageCache.get(cacheKey);
-          if (cachedPage && cachedPage.expires > Date.now() && !req.headers.cookie) {
+          if (cachedPage && cachedPage.expires > Date.now() && !req.headers.cookie && !req.headers.authorization) {
             if (req.headers['if-none-match'] === cachedPage.etag) {
               res.writeHead(304, {
                 ETag: cachedPage.etag,
                 'Cache-Control': cachedPage.cacheControl,
-                Vary: RENDERED_VARY,
+                Vary: varyMerge(res.getHeader('Vary'), RENDERED_VARY),
                 ...baseHeaders(),
               });
               res.end();
@@ -4470,7 +4564,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
               ...baseHeaders(),
               ETag: cachedPage.etag,
               'Cache-Control': cachedPage.cacheControl,
-              Vary: RENDERED_VARY,
+              Vary: varyMerge(res.getHeader('Vary'), RENDERED_VARY),
             });
             res.end(cachedPage.body);
             return;
@@ -4506,7 +4600,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
           // above decides — it is the same loader, on the same URL, with the
           // same request, and `revalidate()` is a decision the loader makes, not
           // a value it computes per render.
-          const wantCache = reqA.cache.seconds > 0 && !req.headers.cookie;
+          const wantCache = reqA.cache.seconds > 0 && !req.headers.cookie && !req.headers.authorization;
           const hdrsB = newHeaderBag();
           const reqB = requestFor(req, rawUrl, '');
           reqB._headers = hdrsB;
@@ -4535,7 +4629,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
               'Content-Type': 'text/html; charset=utf-8',
               ...baseHeaders(),
               'Cache-Control': 'no-store',
-              Vary: RENDERED_VARY,
+              Vary: varyMerge(res.getHeader('Vary'), RENDERED_VARY),
               // Chunked, explicitly: a Content-Length would promise a size this
               // response does not know until the last boundary resolves.
               'Transfer-Encoding': 'chunked',
@@ -4572,7 +4666,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
             // is honoured only when the request carried no cookie — see
             // `pageCache` above for why that check is the framework's.
             const box = reqC.cache || { seconds: 0 };
-            const cacheable = box.seconds > 0 && !req.headers.cookie;
+            const cacheable = box.seconds > 0 && !req.headers.cookie && !req.headers.authorization;
             const etag = `W/"${createHash('sha1').update(body).digest('hex').slice(0, 20)}"`;
             const cacheControl = cacheable
               ? `public, max-age=0, s-maxage=${box.seconds}, stale-while-revalidate=${box.seconds}`
@@ -4600,7 +4694,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
                 ...baseHeaders(),
                 ETag: etag,
                 'Cache-Control': cacheControl,
-                Vary: RENDERED_VARY,
+                Vary: varyMerge(res.getHeader('Vary'), RENDERED_VARY),
               });
               res.end();
               return;
@@ -4610,7 +4704,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
               ...baseHeaders(),
               ETag: etag,
               'Cache-Control': cacheControl,
-              Vary: RENDERED_VARY,
+              Vary: varyMerge(res.getHeader('Vary'), RENDERED_VARY),
             });
             res.end(body);
             return;
@@ -4878,7 +4972,7 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
           'Content-Type': contentType,
           ...fileHeaders,
           'Content-Encoding': 'gzip',
-          Vary: 'Accept-Encoding',
+          Vary: varyMerge(res.getHeader('Vary'), fileHeaders.Vary, 'Accept-Encoding'),
           'Content-Length': gz.length,
         });
         res.end(gz);
@@ -4888,7 +4982,8 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
 
     res.writeHead(200, {
       'Content-Type': contentType,
-      ...(fileHeaders.Vary ? fileHeaders : { ...fileHeaders, Vary: 'Accept-Encoding' }),
+      ...fileHeaders,
+      Vary: varyMerge(res.getHeader('Vary'), fileHeaders.Vary, 'Accept-Encoding'),
       'Accept-Ranges': 'bytes',
     });
     // An unhandled 'error' on a Readable is THROWN, so a file that vanished
@@ -4995,6 +5090,14 @@ export async function serveDirectory(dir, port = 5173, host = '127.0.0.1', opts 
     };
 
     server.on('error', onError);
+    if (!Array.isArray(opts.allowedOrigins) || opts.allowedOrigins.filter(Boolean).length === 0) {
+      if (!opts.quiet) {
+        console.error(
+          '[hydra] server.allowedOrigins is not set: state-changing requests (API routes, actions) ' +
+            'from a non-loopback Origin are refused. Set server.allowedOrigins to your frontend origins.',
+        );
+      }
+    }
     server.on('listening', () => {
       server.removeListener('error', onError);
       server.on('error', (err) => {
@@ -5203,7 +5306,9 @@ export async function runDev(cwd = process.cwd(), opts = {}) {
 
   // Live reload. The rebuild already happened on every save; this is the part
   // that tells the browser, and the overlay for the case where it did not.
-  const hmr = served && served.server ? attachSocketServer(served.server) : null;
+  const hmr = served && served.server
+    ? attachSocketServer(served.server, { allowedOrigins: config.server?.allowedOrigins })
+    : null;
 
   // Watch src/ directory for changes
   const srcDir = path.join(cwd, 'src');
@@ -5345,7 +5450,10 @@ export async function runScript(cwd, file, scriptArgs = []) {
   const { esbuild } = await loadBundlerDeps(cwd);
 
   const pkgNodeModules = path.join(pkgRoot, 'node_modules');
-  const outfile = path.join(os.tmpdir(), `hydra-run-${process.pid}-${Date.now()}.mjs`);
+  // A private directory, not a predictable file name in shared /tmp: a local
+  // user who pre-creates the name as a symlink must not redirect the write.
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hydra-run-'));
+  const outfile = path.join(outDir, 'script.mjs');
   try {
     await esbuild.build({
       entryPoints: [abs],
@@ -5370,6 +5478,9 @@ export async function runScript(cwd, file, scriptArgs = []) {
       ],
     });
   } catch (err) {
+    try {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    } catch {}
     if (!err || !err.errors) throw err;
     for (const e of err.errors) {
       const where = e.location ? `${e.location.file}:${e.location.line}:${e.location.column}: ` : '';
@@ -5386,7 +5497,7 @@ export async function runScript(cwd, file, scriptArgs = []) {
     });
     child.on('exit', (code) => {
       try {
-        fs.rmSync(outfile, { force: true });
+        fs.rmSync(outDir, { recursive: true, force: true });
       } catch {}
       resolve(code || 0);
     });

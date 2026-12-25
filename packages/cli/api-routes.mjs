@@ -45,9 +45,9 @@ import { readBody, requestFor } from './actions.mjs';
 import { httpIntent, sendHttpIntent, sendError } from './http.mjs';
 import { newHeaderBag, flushHeaderBag } from './headers-out.mjs';
 import { routesEsbuildPlugin } from './router.mjs';
-import { compareRoutes, matchRoute } from '../../runtime/router-core.js';
+import { compareRoutes, decodePath, matchDecoded, matchRoute } from '../../runtime/router-core.js';
 
-export { matchRoute };
+export { matchRoute, matchDecoded, decodePath };
 
 const require = createRequire(import.meta.url);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -278,9 +278,9 @@ export function reportError(bundlePath, event, err) {
  * the previous version until the process restarted — while the middleware next to
  * it updated. `loadApi` already handles the dev/prod cache difference.
  */
-export function hooksFor(bundlePath) {
+export function hooksFor(bundlePath, onLoadError = null) {
   if (!bundlePath) return null;
-  const mod = loadApi(bundlePath);
+  const mod = loadApi(bundlePath, onLoadError);
   return mod && mod.hooks ? mod.hooks : null;
 }
 
@@ -308,7 +308,9 @@ export function apiBundleSource(table, middlewareAbs, hooksAbs = null) {
   // to be kept in step with `runtime/router-core.js` and was not — it assigned
   // `params[seg.name] = value`, so `[__proto__].hys` silently dropped the
   // param and `[...__proto__].hys` REPLACED the params prototype.
-  lines.push(`import { matchRoute } from ${JSON.stringify(ROUTER_CORE)};`);
+  // `matchDecoded`: the caller (the runner) decoded the path ONCE and this is
+  // the same string its middleware saw, so matching must not decode again.
+  lines.push(`import { matchDecoded } from ${JSON.stringify(ROUTER_CORE)};`);
   const ids = new Map();
   table.routes.forEach((r, i) => {
     const id = `__api_${i}`;
@@ -357,7 +359,7 @@ export function apiBundleSource(table, middlewareAbs, hooksAbs = null) {
   lines.push('');
   lines.push('/** The route for a URL, or null. */');
   lines.push('export function match(url) {');
-  lines.push('  return matchRoute(url, routes);');
+  lines.push('  return matchDecoded(url, routes);');
   lines.push('}');
   lines.push('');
   return lines.join('\n');
@@ -446,7 +448,7 @@ export async function bundleApi(esbuild, entry, { outfile, cwd, pkgRoot, hydraAl
  * the dev behaviour cannot leak into a `preview` or a real deployment by
  * accident.
  */
-export function loadApi(file) {
+export function loadApi(file, onLoadError = null) {
   if (!file || !fs.existsSync(file)) return null;
   try {
     if (process.env.HYDRA_DEV === '1') {
@@ -454,7 +456,12 @@ export function loadApi(file) {
     }
     return require(file);
   } catch (e) {
+    // `null` is both "no bundle" and "a bundle that will not load", and the
+    // runner has to tell them apart: the first is a project without hooks, the
+    // second is a deployment fault that must not silently drop the request
+    // gate. The callback is the distinction.
     console.error(`[hydra] could not load the API bundle: ${e.message}`);
+    if (typeof onLoadError === 'function') onLoadError(e);
     return null;
   }
 }
@@ -606,7 +613,7 @@ export async function handleApiRequest(req, res, url, bundlePath, options = {}) 
   }
 
   const rawPath = url.split('?')[0];
-  // Decode ONCE, here, and match on the decoded path.
+  // ONE decode, at this boundary, and the SAME one the matcher does.
   //
   // Params used to be taken straight from the raw URL, so `/api/users/%61dmin`
   // produced `params.id === "%61dmin"` while the runner's own routing decoded for
@@ -614,9 +621,17 @@ export async function handleApiRequest(req, res, url, bundlePath, options = {}) 
   // check written as `params.id === 'admin'` was then bypassed by the encoding
   // whenever the handler normalised. `params` are decoded exactly once, and this
   // is where.
+  //
+  // `request.path` is built by `decodePath`, which is segment-wise like the
+  // matcher, so a middleware guard and the route it guards cannot disagree:
+  // `/api/%2561dmin` decodes to `/api/%61dmin` on both sides and answers 404,
+  // where decoding the path once for middleware and again for matching reached
+  // `/api/admin` with the guard reading the harmless form.
   let reqPath;
   try {
-    reqPath = decodeURIComponent(rawPath);
+    // Still a 400 up front, so the error (and its code) has not changed.
+    decodeURIComponent(rawPath);
+    reqPath = decodePath(rawPath);
   } catch {
     sendError(res, 400, 'bad_path', 'the request path is not valid percent-encoding');
     return true;
@@ -654,8 +669,17 @@ export async function handleApiRequest(req, res, url, bundlePath, options = {}) 
     path: reqPath,
     _headers: newHeaderBag(),
   };
+  // Headers an earlier layer (`on_request`) collected: they leave with THIS
+  // answer's status instead of being committed with a 200 before routing, so a
+  // handler that fails 500 still drops their cookies.
+  if (Array.isArray(options.headerBag)) request._headers.push(...options.headerBag);
 
-  const hit = mod.match(reqPath);
+  // The path `request.path` above is built from, matched WITHOUT decoding again.
+  // `rawPath` here would be a second decode — `%2561dmin` became `%61dmin` for
+  // middleware and `admin` for the match. The table is matched here rather than
+  // through the bundle's `match` so a bundle built before this change cannot
+  // reintroduce the second decode.
+  const hit = mod.routes ? matchDecoded(reqPath, mod.routes) : mod.match(reqPath);
 
   // `req.params` for a nested route: `/api/users/[id]` answers with
   // `{"id": "42"}`, and a catch-all gives a list. Set BEFORE the middleware
@@ -777,14 +801,18 @@ export async function handlePageMiddleware(req, res, url, bundlePath, options = 
   const mod = loadApi(bundlePath);
   if (!mod || typeof mod.middleware !== 'function') return { answered: false, headers: [] };
 
-  let reqPath;
-  try {
-    reqPath = decodeURIComponent(url.split('?')[0]);
-  } catch {
-    // A path that is not valid percent-encoding is answered later by the static
-    // layer, which already has a 400 for it. Middleware is not a second opinion.
-    return { answered: false, headers: [] };
-  }
+  // The same segment-wise decode the route matcher does, so what the guard reads
+  // is what the route it guards was matched against. A whole-path
+  // `decodeURIComponent` split `%2F` into a separator the matcher never saw.
+  // A malformed escape stays literal instead of throwing; middleware is not a
+  // second opinion on it.
+  //
+  // `options.decoded` says the caller already did it (the runner decodes once at
+  // its own boundary); decoding a decoded path is how `/dashboard/%2561dmin`
+  // passed the guard and then rendered `/dashboard/admin`.
+  const reqPath = options.decoded
+    ? String(url).split('#')[0].split('?')[0]
+    : decodePath(url.split('?')[0]);
 
   const request = {
     ...requestFor(req, url, ''),
@@ -838,6 +866,10 @@ export function isPageRequest(method, reqPath) {
   if (reqPath.startsWith('/api/') || reqPath === '/api') return false;
   if (reqPath === '/__hydra' || reqPath.startsWith('/__hydra/')) return false;
   const last = reqPath.split('/').pop() || '';
+  // `/dashboard/index.html` IS the page at `/dashboard`: a static host serves the
+  // directory index, and `hydra serve` does too, so treating it as a plain asset
+  // let a request skip the guard and read the guarded page's file.
+  if (last === 'index.html') return true;
   const dot = last.lastIndexOf('.');
   if (dot === -1) return true;
   return !PAGE_EXCLUDED_EXTENSIONS.has(last.slice(dot).toLowerCase());

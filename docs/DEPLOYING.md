@@ -109,7 +109,7 @@ All four are gitignored.
 | a route marked `rendering = "ssr"` | rendered per request, never pre-rendered |
 | a URL nothing matches | the project's `_404`, with status **404** |
 | `/api/...` | the matching handler in `src/api`, or JSON 404 — never `index.html`. A folder is a URL segment: `/api/users/[id].hys` answers `/api/users/42` with `req.params.id === "42"`, and `[...rest].hys` gives a list |
-| `/__hydra/data?url=...` | the loader's result as JSON, used by a client navigation |
+| `/__hydra/data?url=...` | the loader's result as JSON, used by a client navigation; page middleware runs against the target URL's path when `server.middlewarePages` is on |
 | a missing file with an extension | 404, never the SPA shell |
 | any dotfile (e.g. `.git`, `.env`) | 404 |
 
@@ -139,10 +139,15 @@ video are not re-compressed.
 }
 ```
 
-A cross-origin `POST` to a route with an `action` is refused with 403. A request
-with no `Origin` header (curl, a test, a server-to-server call) is allowed: the
-guard exists for the browser case, which is the one that carries a victim's
-cookies.
+A cross-origin `POST` to an `action` or an API route is refused with 403. With
+no `server.allowedOrigins` configured, only a loopback origin is accepted and
+the server warns at startup; set `server.allowedOrigins` to the site's public
+origins for a real deployment. A request with no `Origin` header (curl, a test, a
+server-to-server call) is allowed: the guard exists for the browser case, which
+is the one that carries a victim's cookies. Behind a reverse proxy, set
+`server.trustProxy` to the proxy addresses so the rate limiter reads
+`X-Forwarded-For` right-to-left and buckets by client; a hook (`on_request`) that
+throws answers 500 instead of running the request without the gate.
 
 ## What a loader can see
 

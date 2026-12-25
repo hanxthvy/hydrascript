@@ -9,11 +9,19 @@ use super::*;
 impl Parser {
     pub(super) fn expr(&mut self) -> PResult<Node> {
         // Each expression gets its own chain budget: `f(a.b.b…, c.d.d…)` is two
-        // chains, not one.
-        self.chain = 0;
+        // chains, not one. The outer count is put aside rather than zeroed:
+        // an operand such as `a + (b)` re-enters `expr()`, and if the nested
+        // parse wiped the outer count every term could reset the budget and
+        // build an unbounded spine (or unbounded `Contains` nesting for `in`).
+        // The outer count is added back on return (error or not), so a suffix
+        // after a parenthesised operand is still counted (`a + (b) + c …`),
+        // while a genuinely separate expression (an argument, a list item) is
+        // still a separate chain.
+        let outer = std::mem::replace(&mut self.chain, 0);
         self.enter_depth()?;
         let res = self.ternary();
         self.leave_depth();
+        self.chain = outer.saturating_add(self.chain);
         res
     }
 
@@ -493,6 +501,11 @@ impl Parser {
                     }
                 }
                 TokType::LBrack => {
+                    // `a[0][0][0]…` is a chain whose index expressions are
+                    // parsed via `expr()`. Count the term before the index
+                    // sub-expression so a nested budget cannot hide the spine;
+                    // parsing it first would only count 1 after the restore.
+                    let (line, col) = (n.line, n.col);
                     self.i += 1;
                     // Slice: xs[start:stop]. Python's most-used list idiom and
                     // there is no JS equivalent, so it gets its own node.
@@ -522,7 +535,6 @@ impl Parser {
                             None
                         };
                         self.eat(TokType::RBrack)?;
-                        let (line, col) = (n.line, n.col);
                         self.chain_step(line, col)?;
                         n = Node::new(
                             Kind::Slice {
@@ -541,7 +553,6 @@ impl Parser {
                         None => return Err(self.err("expected an index or a slice".into())),
                     };
                     self.eat(TokType::RBrack)?;
-                    let (line, col) = (n.line, n.col);
                     self.chain_step(line, col)?;
                     n = Node::new(
                         Kind::Index {

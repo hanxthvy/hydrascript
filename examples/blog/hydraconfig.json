@@ -9,7 +9,7 @@
   },
   "server": {
     "port": 5174,
-    "host": "0.0.0.0"
+    "host": "127.0.0.1"
   },
   "compiler": {
     "target": "react-18",

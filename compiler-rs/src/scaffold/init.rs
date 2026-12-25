@@ -84,11 +84,39 @@ pub fn init(args: &[String]) -> ExitCode {
     if opts.template == Template::Blog {
         dirs.push("src/pages/blog");
     }
+    let mut canonical_root: Option<PathBuf> = None;
     if !dry_run {
+        if let Err(e) = fs::create_dir_all(&root) {
+            eprintln!("hydra: cannot create {}: {}", root.display(), e);
+            return ExitCode::from(1);
+        }
+        canonical_root = root.canonicalize().ok();
+        if canonical_root.is_none() {
+            eprintln!("hydra: cannot resolve {}", root.display());
+            return ExitCode::from(1);
+        }
+        // Component by component: `create_dir_all` follows a symlinked `src` or
+        // `public` and would scaffold into whatever it points at.
         for dir in dirs {
-            if let Err(e) = fs::create_dir_all(root.join(dir)) {
-                eprintln!("hydra: cannot create {}: {}", root.join(dir).display(), e);
-                return ExitCode::from(1);
+            let mut cur = root.clone();
+            for part in Path::new(dir).components() {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                        eprintln!(
+                            "hydra: refusing to scaffold through {} (not a real directory)",
+                            cur.display()
+                        );
+                        return ExitCode::from(1);
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        if let Err(e) = fs::create_dir(&cur) {
+                            eprintln!("hydra: cannot create {}: {}", cur.display(), e);
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -259,6 +287,22 @@ pub fn init(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+        // Parent must resolve inside the target root: a symlinked directory
+        // component (even one created between the check above and now) cannot
+        // redirect this write outside the scaffolded project.
+        if let (Some(root_canon), Some(parent)) = (&canonical_root, path.parent()) {
+            match parent.canonicalize() {
+                Ok(p) if p.starts_with(root_canon) => {}
+                _ => {
+                    eprintln!(
+                        "hydra: refusing to write {} outside {}",
+                        path.display(),
+                        root.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+        }
         let mut options = fs::OpenOptions::new();
         options.write(true).truncate(true);
         // `create_new` under no --force closes the window between the collision
@@ -388,5 +432,70 @@ pub(super) fn find_up(start: &Path, filename: &str) -> Option<PathBuf> {
         if !current.pop() {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempTree {
+        root: PathBuf,
+    }
+
+    impl TempTree {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!(
+                "hydra-init-{}-{}-{}",
+                tag,
+                std::process::id(),
+                nanos
+            ));
+            fs::create_dir_all(&root).expect("create temp tree");
+            TempTree { root }
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_scaffold_through_a_symlinked_subdirectory() {
+        let tree = TempTree::new("symlink");
+        let outside = tree.root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let target = tree.root.join("app");
+        fs::create_dir_all(&target).unwrap();
+        // `src` is a symlink: writing src/main.hyx would land in `outside`.
+        std::os::unix::fs::symlink(&outside, target.join("src")).unwrap();
+
+        let arg = target.to_string_lossy().to_string();
+        assert_eq!(init(&[arg, "--force".to_string()]), ExitCode::from(1));
+        assert!(
+            !outside.join("main.hyx").exists(),
+            "nothing may be written through the symlink"
+        );
+        assert!(!target.join("package.json").exists(), "refusal comes before any write");
+    }
+
+    #[test]
+    fn creates_a_real_directory_tree() {
+        let tree = TempTree::new("plain");
+        let target = tree.root.join("app");
+        let arg = target.to_string_lossy().to_string();
+        assert_eq!(
+            init(&[arg, "--yes".to_string(), "--template=blog".to_string()]),
+            ExitCode::SUCCESS
+        );
+        assert!(target.join("src/pages/blog").is_dir());
+        assert!(target.join("package.json").is_file());
     }
 }

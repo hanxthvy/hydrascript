@@ -34,7 +34,7 @@ const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
  * client and silently drops the ones that have gone away, which is the only
  * error handling a dev server needs.
  */
-export function attachSocketServer(httpServer, { path = '/__hydra/hmr', maxClients = 32 } = {}) {
+export function attachSocketServer(httpServer, { path = '/__hydra/hmr', maxClients = 32, allowedOrigins = null } = {}) {
   const clients = new Set();
 
   httpServer.on('upgrade', (req, socket) => {
@@ -53,20 +53,45 @@ export function attachSocketServer(httpServer, { path = '/__hydra/hmr', maxClien
     // absolute source paths and source snippets. The dev server is the one bound
     // to 0.0.0.0, so "it is only dev" is not enough.
     //
-    // A browser always sends Origin on a WebSocket handshake; a non-browser
-    // client (the reload client is a browser, so this is fine) may omit it, and
-    // then `Host` is the only thing to compare against — an attacker's page
-    // cannot forge either header.
+    // `Sec-Fetch-Site: cross-site` is the browser's own statement, which a DNS
+    // rebinding page cannot make lie: it is still cross-site to the browser
+    // even when Origin and Host agree.
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (fetchSite === 'cross-site') {
+      socket.destroy();
+      return;
+    }
+    // Same-origin only: compare `Origin` against the server's declared
+    // allowlist, and with none declared accept only a loopback origin (the Host
+    // header is client-supplied and rebinding makes it agree with Origin, so it
+    // is not a control). A non-browser client omits Origin; Host must still be
+    // present.
     const origin = req.headers.origin;
     const host = req.headers.host;
     if (origin) {
-      let originHost;
+      let parsed;
       try {
-        originHost = new URL(origin).host;
+        parsed = new URL(origin);
       } catch {
-        originHost = null;
+        socket.destroy();
+        return;
       }
-      if (!originHost || !host || originHost !== host) {
+      const allowed = Array.isArray(allowedOrigins) ? allowedOrigins.filter(Boolean) : [];
+      const ok =
+        allowed.length > 0
+          ? allowed.some((entry) => {
+              try {
+                const a = new URL(String(entry).includes('://') ? String(entry) : `//${entry}`, 'http://localhost');
+                return a.host === parsed.host;
+              } catch {
+                return false;
+              }
+            })
+          : parsed.hostname === 'localhost' ||
+            parsed.hostname === '127.0.0.1' ||
+            parsed.hostname === '[::1]' ||
+            parsed.hostname === '::1';
+      if (!ok) {
         socket.destroy();
         return;
       }
